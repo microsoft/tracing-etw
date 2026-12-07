@@ -21,7 +21,7 @@ const FILETIME_UNIX_EPOCH_TICKS: u64 = FILETIME_UNIX_EPOCH_SECONDS * 10_000_000;
 /// Other targets use an epoch placeholder for the no-op exporter, which never
 /// serializes timestamps or reads a clock.
 #[derive(Copy, Clone)]
-pub(crate) struct Timestamp {
+pub struct Timestamp {
     #[cfg(windows)]
     value: windows_sys::Win32::Foundation::FILETIME,
     #[cfg(unix)]
@@ -98,6 +98,11 @@ impl Timestamp {
         }
     }
 
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    pub(crate) fn unix_seconds(self) -> i64 {
+        self.unix_parts().0
+    }
+
     pub(crate) fn unix_nanoseconds(self) -> i128 {
         let (seconds, nanoseconds) = self.unix_parts();
         i128::from(seconds) * 1_000_000_000 + i128::from(nanoseconds)
@@ -105,8 +110,9 @@ impl Timestamp {
 }
 
 /// A timestamp broken down into UTC civil calendar fields.
+#[cfg(any(windows, target_os = "linux", test))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct CivilTime {
+pub(crate) struct CivilTime {
     pub(crate) year: i64,
     pub(crate) month: u8,
     pub(crate) day: u8,
@@ -116,6 +122,7 @@ pub struct CivilTime {
     pub(crate) nanosecond: u32,
 }
 
+#[cfg(any(windows, target_os = "linux", test))]
 impl CivilTime {
     /// Converts Unix seconds and a positive sub-second nanosecond component.
     fn from_unix(secs: i64, nanosecond: u32) -> Self {
@@ -136,15 +143,9 @@ impl CivilTime {
             nanosecond,
         }
     }
-
-    /// Returns Unix seconds, rounding down to the start of the current second.
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-    pub(crate) fn unix_seconds(&self) -> i64 {
-        let days = days_from_civil(self.year, self.month, self.day);
-        days * 86_400 + self.hour as i64 * 3_600 + self.minute as i64 * 60 + self.second as i64
-    }
 }
 
+#[cfg(any(windows, target_os = "linux", test))]
 impl From<Timestamp> for CivilTime {
     fn from(value: Timestamp) -> Self {
         let (secs, nanosecond) = value.unix_parts();
@@ -152,7 +153,8 @@ impl From<Timestamp> for CivilTime {
     }
 }
 
-// Howard Hinnant's civil_from_days and days_from_civil algorithms.
+// Howard Hinnant's civil_from_days algorithm.
+#[cfg(any(windows, target_os = "linux", test))]
 fn civil_from_days(days: i64) -> (i64, u8, u8) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -165,18 +167,6 @@ fn civil_from_days(days: i64) -> (i64, u8, u8) {
     let month = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
     let year = y + if month <= 2 { 1 } else { 0 };
     (year, month, day)
-}
-
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-fn days_from_civil(year: i64, month: u8, day: u8) -> i64 {
-    let m = month as i64;
-    let d = day as i64;
-    let y = if m <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
 }
 
 // Fits every four-digit year with nanoseconds; extreme years spill to the heap.
@@ -267,34 +257,16 @@ mod tests {
         ] {
             let ct = CivilTime::from_unix(seconds, nanoseconds);
             assert_eq!(to_rfc3339(ct).as_str(), expected);
-            assert_eq!(ct.unix_seconds(), seconds);
-        }
-    }
-
-    #[test]
-    fn unix_seconds_round_trips() {
-        for secs in [
-            0,
-            1,
-            -1,
-            86_400,
-            1_582_977_600,
-            1_704_164_645,
-            -62_135_596_800,
-        ] {
-            let ct = CivilTime::from_unix(secs, 999_999_999);
-            assert_eq!(ct.unix_seconds(), secs);
         }
     }
 
     #[test]
     fn extended_year_formatting() {
-        for (year, expected) in [
-            (-1, "-0001-01-01T00:00:00+00:00"),
-            (0, "0000-01-01T00:00:00+00:00"),
-            (10_000, "+10000-01-01T00:00:00+00:00"),
+        for (secs, expected) in [
+            (-62_198_755_200, "-0001-01-01T00:00:00+00:00"),
+            (-62_167_219_200, "0000-01-01T00:00:00+00:00"),
+            (253_402_300_800, "+10000-01-01T00:00:00+00:00"),
         ] {
-            let secs = days_from_civil(year, 1, 1) * 86_400;
             assert_eq!(to_rfc3339(CivilTime::from_unix(secs, 0)).as_str(), expected);
         }
     }
@@ -369,8 +341,9 @@ mod tests {
             "Native clock returned a date before 2024"
         );
         assert!(nanoseconds < 1_000_000_000);
+        assert_eq!(timestamp.unix_seconds(), seconds);
         let civil = CivilTime::from(timestamp);
-        assert_eq!(civil.unix_seconds(), seconds);
+        assert!(civil.year >= 2024);
         assert_eq!(civil.nanosecond, nanoseconds);
     }
 }

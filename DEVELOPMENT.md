@@ -88,7 +88,8 @@ Entered-span state and the lazily initialized native event builder share one
 TLS allocation. Standalone enter, exit, and contextual event emission pass the
 already accessed event context to the writer, avoiding a second native TLS
 lookup. The entered stack and builder are borrowed independently; user
-formatting runs without a borrowed entered stack.
+formatting runs without a borrowed entered stack, and reentrant emission during
+formatting falls back to a temporary builder.
 
 ### Span storage and lifetime
 
@@ -164,10 +165,11 @@ copied once into an exactly sized allocation. Common Schema timestamps are
 formatted without allocating, once per event.
 
 Normal output skips OpenTelemetry context lookups and ID formatting. Common
-Schema looks up OpenTelemetry context through the dispatcher the layer was
-registered with, except for span start events. A layer that was never
-registered cannot tell which registry owns a span ID and uses local span IDs
-instead.
+Schema does not emit span start events; for events and span stops, it looks up
+OpenTelemetry context through the dispatcher the layer was registered with.
+When no valid OpenTelemetry context is available—including when a layer was
+never registered and cannot tell which registry owns a span ID—it writes local
+`spanId`/`parentId` values and omits `traceId`.
 
 Wall-clock timestamps use Windows `GetSystemTimePreciseAsFileTime` (`FILETIME`)
 or Unix `clock_gettime(CLOCK_REALTIME)` (`timespec`), without Rust standard-library

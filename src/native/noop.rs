@@ -1,6 +1,6 @@
 use core::{marker::PhantomData, pin::Pin};
 extern crate alloc;
-use alloc::sync::Arc;
+use alloc::{string::ToString, sync::Arc};
 
 use crate::error::EtwError;
 
@@ -25,8 +25,16 @@ impl<Mode: OutputMode> crate::native::ProviderTraits for Provider<Mode> {
         true
     }
 
-    fn is_valid_provider(_provider_name: &str) -> Result<(), EtwError> {
-        Ok(())
+    fn is_valid_provider(provider_name: &str) -> Result<(), EtwError> {
+        if provider_name.is_empty() || provider_name.contains('\0') {
+            Err(EtwError::InvalidProviderNameCharacters(
+                provider_name.to_string(),
+            ))
+        } else if provider_name.len() >= 32768 {
+            Err(EtwError::TooManyCharacters(provider_name.len()))
+        } else {
+            Ok(())
+        }
     }
 
     fn is_valid_group(_provider_name: &str, _value: &ProviderGroupId) -> Result<(), EtwError> {
@@ -62,7 +70,7 @@ impl<OutMode: OutputMode> crate::native::EventWriter<OutMode> for Provider<OutMo
 
     fn span_stop(
         self: Pin<&Self>,
-        _start_stop_times: (time::CivilTime, time::CivilTime),
+        _start_stop_times: (time::Timestamp, time::Timestamp),
         _data: crate::layer::common::SpanRef,
         _keyword: u64,
         _event_tag: u32,
@@ -71,7 +79,7 @@ impl<OutMode: OutputMode> crate::native::EventWriter<OutMode> for Provider<OutMo
 
     fn write_record(
         self: Pin<&Self>,
-        _timestamp: time::CivilTime,
+        _timestamp: time::Timestamp,
         _current_span: u64,
         _parent_span: u64,
         _event_name: &str,

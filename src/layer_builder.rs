@@ -401,3 +401,90 @@ impl<OutMode: OutputMode + 'static> LayerBuilder<OutMode> {
         Ok(self.new_registry_layer())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_empty_nul_and_overlong_provider_names() {
+        assert!(matches!(
+            LayerBuilder::new("").build_subscriber(),
+            Err(EtwError::InvalidProviderNameCharacters(_))
+        ));
+        assert!(matches!(
+            LayerBuilder::new("bad\0name").build_subscriber(),
+            Err(EtwError::InvalidProviderNameCharacters(_))
+        ));
+
+        #[cfg(target_os = "linux")]
+        {
+            let max_ok = "a".repeat(233);
+            assert!(LayerBuilder::new(&max_ok).build_subscriber().is_ok());
+
+            let too_long = "a".repeat(234);
+            assert!(matches!(
+                LayerBuilder::new(&too_long).build_subscriber(),
+                Err(EtwError::TooManyCharacters(234))
+            ));
+
+            assert!(matches!(
+                LayerBuilder::new("ValidProvider")
+                    .with_provider_group("")
+                    .build_subscriber(),
+                Err(EtwError::InvalidProviderGroupCharacters(_))
+            ));
+            assert!(matches!(
+                LayerBuilder::new("ValidProvider")
+                    .with_provider_group("BadUpper")
+                    .build_subscriber(),
+                Err(EtwError::InvalidProviderGroupCharacters(_))
+            ));
+
+            let group_ok = "a".repeat(230);
+            assert!(
+                LayerBuilder::new(&group_ok)
+                    .with_provider_group("abc")
+                    .build_subscriber()
+                    .is_ok()
+            );
+            assert!(matches!(
+                LayerBuilder::new(&group_ok)
+                    .with_provider_group("abcd")
+                    .build_subscriber(),
+                Err(EtwError::TooManyCharacters(234))
+            ));
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let max_ok = "a".repeat(32767);
+            let too_long = "a".repeat(32768);
+            if cfg!(miri) {
+                assert!(
+                    crate::native::Provider::<NormalOutput>::is_valid_provider(&max_ok).is_ok()
+                );
+                assert!(matches!(
+                    crate::native::Provider::<NormalOutput>::is_valid_provider(&too_long),
+                    Err(EtwError::TooManyCharacters(32768))
+                ));
+            } else {
+                assert!(LayerBuilder::new(&max_ok).build_subscriber().is_ok());
+                assert!(matches!(
+                    LayerBuilder::new(&too_long).build_subscriber(),
+                    Err(EtwError::TooManyCharacters(32768))
+                ));
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            assert!(matches!(
+                LayerBuilder::new("ValidProvider")
+                    .with_provider_group(crate::ProviderGroupId::zero())
+                    .build_subscriber(),
+                Err(EtwError::EmptyProviderGroupGuid)
+            ));
+        }
+    }
+}

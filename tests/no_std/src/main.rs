@@ -85,6 +85,35 @@ fn exercise_subscriber(subscriber: impl Subscriber) {
     assert!(!subscriber.try_close(span));
     assert!(subscriber.try_close(child));
 
+    // Also exercise fieldless spans and events (important for Common Schema PartC).
+    let empty_span_meta = trace::callsite! {
+        name: "NoStdEmptySpan",
+        kind: Kind::SPAN,
+        target: module_path!(),
+        level: Level::INFO,
+        fields:
+    }
+    .metadata();
+    let empty_span = subscriber.new_span(&Attributes::new_root(
+        empty_span_meta,
+        &empty_span_meta.fields().value_set(&[]),
+    ));
+    subscriber.enter(&empty_span);
+    let empty_event_meta = trace::callsite! {
+        name: "NoStdEmptyEvent",
+        kind: Kind::EVENT,
+        target: module_path!(),
+        level: Level::INFO,
+        fields:
+    }
+    .metadata();
+    subscriber.event(&trace::Event::new(
+        empty_event_meta,
+        &empty_event_meta.fields().value_set(&[]),
+    ));
+    subscriber.exit(&empty_span);
+    assert!(subscriber.try_close(empty_span));
+
     // Leave the final reference entered so native thread-exit cleanup runs.
     let entered = subscriber.new_span(&Attributes::new_root(
         metadata,
@@ -105,9 +134,9 @@ fn exercise() {
             .build_subscriber()
             .unwrap(),
     );
-    // The fixture deliberately has no direct paste/tracing-core dependencies,
+    // The fixture deliberately has no direct tracing-core dependency,
     // and renames both public crates to check exported-macro hygiene.
-    exporter::etw_event!(name: "NoStdMacro", Level::INFO, 1, value = 42u64);
+    exporter::etw_event!(name: "NoStd.Macro", Level::INFO, 1, value = 42u64);
 }
 
 #[cfg(target_os = "linux")]

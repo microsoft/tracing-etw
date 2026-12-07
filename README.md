@@ -60,13 +60,15 @@ callbacks can outlive the module.
 
 ## OpenTelemetry span IDs
 
-Only Common Schema output writes trace and span IDs as text. It does not look
-up OpenTelemetry context for span start events. Layers that are never
-registered, such as replacements installed with
+Only Common Schema output writes trace and span IDs as text (on events and span
+stops; Common Schema does not emit span start events). When no valid
+OpenTelemetry context is available—including for the standalone subscriber or
+layers that are never registered, such as replacements installed with
 `tracing_subscriber::reload::Handle::reload` or layers inside a subscriber
-shared through `Arc`, use local span IDs instead of OpenTelemetry IDs.
+shared through `Arc`—it writes local `spanId` (and `parentId`) values and omits
+`traceId`.
 
-## MSV
+## MSRV
 
 Minimum supported Rust version is 1.85 (edition 2024).
 

@@ -8,7 +8,7 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
 use crate::{
     native::{EventWriter, OutputMode, time::Timestamp},
-    statics::GLOBAL_ACTIVITY_SEED,
+    statics::{GLOBAL_ACTIVITY_SEED, activity_id_from_seed},
     sync::RwLock,
     values::{
         ValueTypes,
@@ -122,6 +122,10 @@ impl SpanStrings {
                 .parent_span_id
                 .map(|pid| crate::native::to_hex_utf8_bytes(pid.into())),
         })
+    }
+
+    pub(crate) fn trace_id(&self) -> Option<&[u8; 32]> {
+        (self.trace_id[0] != 0).then_some(&self.trace_id)
     }
 
     pub(crate) fn parent_span_id(&self) -> Option<&[u8; 16]> {
@@ -238,8 +242,8 @@ impl SpanRef<'_> {
         *self.data.metadata.level()
     }
 
-    pub(crate) fn timestamp(&self) -> crate::native::time::CivilTime {
-        self.data.start_time.into()
+    pub(crate) fn timestamp(&self) -> Timestamp {
+        self.data.start_time
     }
 
     // LE bytes rather than a GUID so we don't need a dependency on a GUID type
@@ -258,8 +262,13 @@ impl SpanRef<'_> {
         self.data.fields.iter()
     }
 
-    pub(crate) fn field_count(&self) -> usize {
-        self.data.fields.len()
+    pub(crate) fn present_field_count(&self, limit: u8) -> u8 {
+        self.data
+            .fields
+            .iter()
+            .filter(|f| !matches!(f.value, ValueTypes::None))
+            .take(limit as usize)
+            .count() as u8
     }
 
     // Built on demand: only some output modes write these strings.
@@ -331,31 +340,17 @@ impl PreparedSpanData {
 
     fn finish(self, id: &tracing::span::Id, parent: Option<&tracing::span::Id>) -> SpanData {
         let parent_span_id = parent.map_or(0, |id| id.into_u64());
-        let mut data = SpanData {
+        SpanData {
             fields: self.fields,
-            activity_id: self.activity_seed,
-            related_activity_id: self.activity_seed,
+            activity_id: activity_id_from_seed(self.activity_seed, id.into_u64()),
+            related_activity_id: activity_id_from_seed(self.activity_seed, parent_span_id),
             start_time: Timestamp::UNIX_EPOCH,
             metadata: self.metadata,
             ids: SpanIds {
                 span_id: id.into_non_zero_u64(),
                 parent_span_id: NonZeroU64::new(parent_span_id),
             },
-        };
-
-        let (_, half) = data.activity_id.split_at_mut(8);
-        half.copy_from_slice(&id.into_u64().to_le_bytes());
-
-        data.activity_id[0] = 1;
-        data.related_activity_id[0] = if parent_span_id != 0 {
-            let (_, half) = data.related_activity_id.split_at_mut(8);
-            half.copy_from_slice(&parent_span_id.to_le_bytes());
-            1
-        } else {
-            0
-        };
-
-        data
+        }
     }
 }
 
@@ -696,7 +691,7 @@ fn write_span_stop<OutMode: OutputMode>(
     otel_span_strings: Option<OtelSpanStrings>,
 ) {
     writer.span_stop(
-        (data.start_time.into(), stop_timestamp.into()),
+        (data.start_time, stop_timestamp),
         SpanRef {
             data,
             otel_span_strings,
@@ -775,7 +770,7 @@ fn write_event_with<OutMode: OutputMode>(
     };
 
     writer.write_record(
-        timestamp.into(),
+        timestamp,
         current_span,
         parent_span,
         name,
@@ -1548,21 +1543,11 @@ mod tests {
     impl EventWriter<CommonSchemaOutput> for RecordingWriter {
         fn span_start(self: Pin<&Self>, _: SpanRef<'_>, _: u64, _: u32) {}
 
-        fn span_stop(
-            self: Pin<&Self>,
-            _: (
-                crate::native::time::CivilTime,
-                crate::native::time::CivilTime,
-            ),
-            _: SpanRef<'_>,
-            _: u64,
-            _: u32,
-        ) {
-        }
+        fn span_stop(self: Pin<&Self>, _: (Timestamp, Timestamp), _: SpanRef<'_>, _: u64, _: u32) {}
 
         fn write_record(
             self: Pin<&Self>,
-            _: crate::native::time::CivilTime,
+            _: Timestamp,
             current_span: u64,
             parent_span: u64,
             _: &str,
@@ -1602,22 +1587,13 @@ mod tests {
             self.assert_unlocked();
         }
 
-        fn span_stop(
-            self: Pin<&Self>,
-            _: (
-                crate::native::time::CivilTime,
-                crate::native::time::CivilTime,
-            ),
-            _: SpanRef<'_>,
-            _: u64,
-            _: u32,
-        ) {
+        fn span_stop(self: Pin<&Self>, _: (Timestamp, Timestamp), _: SpanRef<'_>, _: u64, _: u32) {
             self.assert_unlocked();
         }
 
         fn write_record(
             self: Pin<&Self>,
-            _: crate::native::time::CivilTime,
+            _: Timestamp,
             _: u64,
             _: u64,
             _: &str,
@@ -1661,10 +1637,7 @@ mod tests {
             fn span_start(self: Pin<&Self>, _: SpanRef<'_>, _: u64, _: u32) {}
             fn span_stop(
                 self: Pin<&Self>,
-                _: (
-                    crate::native::time::CivilTime,
-                    crate::native::time::CivilTime,
-                ),
+                _: (Timestamp, Timestamp),
                 _: SpanRef<'_>,
                 _: u64,
                 _: u32,
@@ -1672,7 +1645,7 @@ mod tests {
             }
             fn write_record(
                 self: Pin<&Self>,
-                _: crate::native::time::CivilTime,
+                _: Timestamp,
                 _: u64,
                 _: u64,
                 _: &str,
@@ -1754,10 +1727,7 @@ mod tests {
             }
             fn span_stop(
                 self: Pin<&Self>,
-                _: (
-                    crate::native::time::CivilTime,
-                    crate::native::time::CivilTime,
-                ),
+                _: (Timestamp, Timestamp),
                 _: SpanRef<'_>,
                 _: u64,
                 _: u32,
@@ -1766,7 +1736,7 @@ mod tests {
             }
             fn write_record(
                 self: Pin<&Self>,
-                _: crate::native::time::CivilTime,
+                _: Timestamp,
                 _: u64,
                 _: u64,
                 _: &str,

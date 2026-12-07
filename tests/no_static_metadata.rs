@@ -4,12 +4,14 @@ use tracing_subscriber::prelude::*;
 #[cfg(target_os = "windows")]
 #[used]
 #[unsafe(link_section = ".rdata$zRSETW5")]
-static mut NULL_METADATA_1: *const tracing_etw::_details::EventMetadata = std::ptr::null();
+static NULL_METADATA_1: tracing_etw::_details::EventMetadataPtr =
+    tracing_etw::_details::EventMetadataPtr::NONE;
 
 #[cfg(target_os = "windows")]
 #[used]
 #[unsafe(link_section = ".rdata$zRSETW5")]
-static mut NULL_METADATA_2: *const tracing_etw::_details::EventMetadata = std::ptr::null();
+static NULL_METADATA_2: tracing_etw::_details::EventMetadataPtr =
+    tracing_etw::_details::EventMetadataPtr::NONE;
 
 #[test]
 fn tracing_event_without_static_metadata() {

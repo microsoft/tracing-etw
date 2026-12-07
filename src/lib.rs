@@ -110,10 +110,10 @@
 //! Performance will vary from machine to machine, but this crate should be
 //! fast enough to log tens of thousands of events per second.
 //!
-//! There are benchmarks available in the code, but they currently rely on
-//! an unpublished crate to start and stop an ETW tracing session
-//! (and rely on the user to manually start collecting events with the
-//! `perf` tool on Linux). Future work will make these easier to run locally.
+//! Criterion benchmarks are available in `benches/` and can be run locally
+//! without an external collector to measure disabled-call overhead and
+//! unfiltered event/span construction. Measuring end-to-end kernel delivery
+//! still requires an active ETW session or Linux `perf` collection.
 //!
 //! ### Disabled Events
 //!
@@ -163,18 +163,19 @@
 //! - Event string fields are borrowed and copied directly into the event builder,
 //!   without an intermediate heap copy.
 //!
-//! - Logging a span allocates a copy of the span's fields on the heap. This is needed
-//!   so the values can be updated during execution and the final payload values logged
-//!   when the span ends. Span string and `Debug` fields are therefore converted to owned
-//!   strings (formatted on the stack first, then copied into an exactly sized allocation).
-//!   This allocation is freed when the span ends.
+//! - Logging a span allocates storage for the span's metadata and fields on the heap
+//!   so values can be updated during execution and logged when the span ends. Span
+//!   string and `Debug` fields are formatted on the stack first, then copied into an
+//!   exactly sized owned string. Field slices and owned strings are freed when the
+//!   span closes, while each of the 32 shards caches up to four released span-entry
+//!   allocations for reuse.
 //!
-//! - The first time an event is logged (the event is enabled at the platform layer and
-//!   the logging code is run), this crate will scan the binary for any metadata left
-//!   by the `etw_event!` macro. This information will be cached in a single heap
-//!   allocation for later use by other logging calls. This cached memory is never freed
-//!   until the process exits; if this crate is used in a dynamic library that unloads
-//!   before the process exits, the memory will be leaked.
+//! - When the first callsite is registered or checked (or when a provider is
+//!   created on Linux), this crate scans the binary for metadata left by the
+//!   `etw_event!` macro and caches it in a single heap allocation for later
+//!   lookups. This cached memory is never freed until the process exits; if this
+//!   crate is used in a dynamic library that unloads before the process exits,
+//!   the memory will be leaked.
 //!
 //! - A thread-local event builder is allocated for each thread that logs an event
 //!   (each Windows fiber when `std` is disabled).
@@ -182,7 +183,9 @@
 //!   will stay alive until the thread ends. Additionally, the builder itself will allocate
 //!   scratch space for constructing the event. This scratch space will grow to fit the
 //!   very largest event that has been logged so far, but will not shrink. Generally,
-//!   this should not be much more than a few kilobytes per-thread.
+//!   this should not be much more than a few kilobytes per-thread. Reentrant logging
+//!   triggered inside a `Debug` or `Display` implementation while an event is already
+//!   being formatted on the same thread allocates a short-lived fallback builder instead.
 //!
 //! ### Miscellaneous
 //!
@@ -252,7 +255,7 @@ pub use native::{CommonSchemaOutput, GuidWrapper, NormalOutput, OutputMode, Prov
 #[macro_export]
 macro_rules! etw_event {
     (target: $target:expr, name: $name:expr, $lvl:expr, $kw:expr, $tags:expr, { $($fields:tt)* } )=> ({
-        use $crate::_details::{paste, tracing, tracing_core};
+        use $crate::_details::{tracing, tracing_core};
         use tracing::Callsite;
 
         static CALLSITE: tracing::callsite::DefaultCallsite =
@@ -277,28 +280,16 @@ macro_rules! etw_event {
         #[used]
         static ETW_META: $crate::_details::EventMetadata = $crate::_details::EventMetadata{
             kw: $kw,
-            // TODO: Hash the callsite identity at compile time, or get Identifier to implement Ord
             identity: tracing_core::identify_callsite!(&CALLSITE),
             event_tag: $tags as u32
         };
 
-        // These two statics need to be mut to avoid compiler errors about *const EventMetadata not being Sync.
-
-        paste! {
-            #[cfg(target_os = "linux")]
-            #[unsafe(link_section = "_etw_kw")]
-            #[allow(non_upper_case_globals)]
-            #[used]
-            static mut [<ETW_META_PTR $name>]: *const $crate::_details::EventMetadata = &ETW_META;
-        }
-
-        paste! {
-            #[cfg(target_os = "windows")]
-            #[unsafe(link_section = ".rdata$zRSETW5")]
-            #[allow(non_upper_case_globals)]
-            #[used]
-            static mut [<ETW_META_PTR $name>]: *const $crate::_details::EventMetadata = &ETW_META;
-        }
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        #[cfg_attr(target_os = "linux", unsafe(link_section = "_etw_kw"))]
+        #[cfg_attr(target_os = "windows", unsafe(link_section = ".rdata$zRSETW5"))]
+        #[used]
+        static ETW_META_PTR: $crate::_details::EventMetadataPtr =
+            $crate::_details::EventMetadataPtr(&ETW_META);
 
         let enabled = tracing::level_enabled!($lvl) && {
             let interest = CALLSITE.interest();
@@ -341,16 +332,6 @@ macro_rules! etw_event {
     );
     (target: $target:expr, name: $name:expr, $lvl:expr, $kw:expr, $($arg:tt)+ ) => (
         $crate::etw_event!(target: $target, name: $name, $lvl, $kw, 0, { $($arg)+ })
-    );
-    (name: $name:expr, $lvl:expr, $kw:expr, { $($fields:tt)* }, $($arg:tt)+ ) => (
-        $crate::etw_event!(
-            target: module_path!(),
-            name: $name,
-            $lvl,
-            $kw,
-            0,
-            { message = format_args!($($arg)+), $($fields)* }
-        )
     );
     (name: $name:expr, $lvl:expr, $kw:expr, { $($fields:tt)* }, $($arg:tt)+ ) => (
         $crate::etw_event!(

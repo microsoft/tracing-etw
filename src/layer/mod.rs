@@ -40,14 +40,25 @@ impl<OutMode: OutputMode, S> _EtwTracingSubscriber<OutMode, S> {
         callsite: &callsite::Identifier,
         level: &tracing_core::Level,
     ) -> bool {
-        let etw_meta = get_event_metadata(callsite);
-        let keyword = if let Some(meta) = etw_meta {
-            meta.kw
-        } else {
-            self.default_keyword
-        };
-
+        let keyword = get_event_metadata(callsite).map_or(self.default_keyword, |meta| meta.kw);
         self.provider.enabled(level, keyword)
+    }
+
+    pub(crate) fn callsite_interest(
+        &self,
+        metadata: &'static tracing::Metadata<'static>,
+    ) -> tracing_core::Interest {
+        if crate::native::Provider::<OutMode>::supports_enable_callback() {
+            if self.is_enabled(&metadata.callsite(), metadata.level()) {
+                tracing_core::Interest::always()
+            } else {
+                tracing_core::Interest::never()
+            }
+        } else {
+            // Returning "sometimes" means `enabled` will be called every time an event
+            // or span is created from the callsite, performing a dynamic check.
+            tracing_core::Interest::sometimes()
+        }
     }
 }
 

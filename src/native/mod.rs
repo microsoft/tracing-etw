@@ -1,9 +1,9 @@
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub mod etw;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(miri)))]
 pub(crate) use etw::_start__etw_kw;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(miri)))]
 pub(crate) use etw::_stop__etw_kw;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
@@ -23,9 +23,9 @@ pub use noop::ProviderGroupId;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub mod user_events;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(miri)))]
 pub(crate) use user_events::_start__etw_kw;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(miri)))]
 pub(crate) use user_events::_stop__etw_kw;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
@@ -38,6 +38,8 @@ pub(crate) use eventheader::Guid as native_guid;
 #[cfg(not(target_os = "linux"))]
 pub(crate) use tracelogging_dynamic::Guid as native_guid;
 
+#[cfg(any(windows, target_os = "linux", test))]
+pub(crate) mod common_schema;
 pub(crate) mod time;
 
 use crate::error::EtwError;
@@ -66,14 +68,18 @@ impl EventContext {
     }
 
     #[cfg(any(windows, target_os = "linux"))]
-    pub(crate) fn with_builder<R>(
-        &self,
-        f: impl FnOnce(core::cell::RefMut<'_, LocalEventBuilder>) -> R,
-    ) -> R {
-        f(self
+    pub(crate) fn with_builder<R>(&self, f: impl FnOnce(&mut LocalEventBuilder) -> R) -> R {
+        let cell = self
             .builder
-            .get_or_init(|| core::cell::RefCell::new(LocalEventBuilder::new()))
-            .borrow_mut())
+            .get_or_init(|| core::cell::RefCell::new(LocalEventBuilder::new()));
+        if let Ok(mut eb) = cell.try_borrow_mut() {
+            f(&mut eb)
+        } else {
+            // Reentrant tracing inside Debug/Display formatting cannot share the
+            // outer event builder without corrupting its in-progress buffers.
+            let mut fallback = LocalEventBuilder::new();
+            f(&mut fallback)
+        }
     }
 }
 
@@ -101,7 +107,7 @@ impl<W: EventWriter<Mode>, Mode: OutputMode> EventWriter<Mode> for ContextWriter
 
     fn span_stop(
         self: Pin<&Self>,
-        times: (time::CivilTime, time::CivilTime),
+        times: (time::Timestamp, time::Timestamp),
         data: crate::layer::common::SpanRef<'_>,
         keyword: u64,
         event_tag: u32,
@@ -112,7 +118,7 @@ impl<W: EventWriter<Mode>, Mode: OutputMode> EventWriter<Mode> for ContextWriter
 
     fn write_record(
         self: Pin<&Self>,
-        timestamp: time::CivilTime,
+        timestamp: time::Timestamp,
         current_span: u64,
         parent_span: u64,
         event_name: &str,
@@ -157,8 +163,8 @@ macro_rules! delegate_event_writer {
         fn span_stop(
             self: core::pin::Pin<&Self>,
             times: (
-                crate::native::time::CivilTime,
-                crate::native::time::CivilTime,
+                crate::native::time::Timestamp,
+                crate::native::time::Timestamp,
             ),
             data: crate::layer::common::SpanRef<'_>,
             keyword: u64,
@@ -172,7 +178,7 @@ macro_rules! delegate_event_writer {
         }
         fn write_record(
             self: core::pin::Pin<&Self>,
-            timestamp: crate::native::time::CivilTime,
+            timestamp: crate::native::time::Timestamp,
             current_span: u64,
             parent_span: u64,
             event_name: &str,
@@ -358,7 +364,7 @@ pub trait EventWriter<OutMode: OutputMode> {
 
     fn span_stop_in_context(
         self: Pin<&Self>,
-        times: (time::CivilTime, time::CivilTime),
+        times: (time::Timestamp, time::Timestamp),
         data: crate::layer::common::SpanRef<'_>,
         keyword: u64,
         event_tag: u32,
@@ -370,7 +376,7 @@ pub trait EventWriter<OutMode: OutputMode> {
     #[allow(clippy::too_many_arguments)]
     fn write_record_in_context(
         self: Pin<&Self>,
-        timestamp: time::CivilTime,
+        timestamp: time::Timestamp,
         current_span: u64,
         parent_span: u64,
         event_name: &str,
@@ -403,7 +409,7 @@ pub trait EventWriter<OutMode: OutputMode> {
 
     fn span_stop(
         self: Pin<&Self>,
-        start_stop_times: (time::CivilTime, time::CivilTime),
+        start_stop_times: (time::Timestamp, time::Timestamp),
         data: crate::layer::common::SpanRef,
         keyword: u64,
         event_tag: u32,
@@ -412,7 +418,7 @@ pub trait EventWriter<OutMode: OutputMode> {
     #[allow(clippy::too_many_arguments)]
     fn write_record(
         self: Pin<&Self>,
-        timestamp: time::CivilTime,
+        timestamp: time::Timestamp,
         current_span: u64,
         parent_span: u64,
         event_name: &str,

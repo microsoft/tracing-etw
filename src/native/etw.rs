@@ -1,6 +1,6 @@
-use core::{marker::PhantomData, ops::DerefMut, pin::Pin};
+use core::{marker::PhantomData, pin::Pin};
 extern crate alloc;
-use alloc::sync::Arc;
+use alloc::{string::ToString, sync::Arc};
 
 use tracelogging::*;
 use tracelogging_dynamic::EventBuilder;
@@ -9,18 +9,24 @@ use crate::{
     error::EtwError,
     layer::common::SpanStrings,
     native::{CommonSchemaOutput, NormalOutput, OutputMode, time},
-    statics::GLOBAL_ACTIVITY_SEED,
+    statics::{GLOBAL_ACTIVITY_SEED, activity_id_from_seed, non_empty_activity_id},
     values::{event_values::*, *},
 };
 
 // Items within this .rdata section will be sorted alphabetically, thus the start is named with "0", the end "9", and each metadata "5".
-// If these statics aren't mut then everything will silently fail to work.
+// Distinct non-zero sentry values prevent identical-COMDAT folding from merging the boundaries.
+#[cfg(not(miri))]
 #[allow(non_upper_case_globals)]
 #[unsafe(link_section = ".rdata$zRSETW0")]
-pub(crate) static mut _start__etw_kw: usize = 0;
+#[used]
+pub(crate) static _start__etw_kw: crate::_details::EventMetadataPtr =
+    crate::_details::EventMetadataPtr(core::ptr::without_provenance(1));
+#[cfg(not(miri))]
 #[allow(non_upper_case_globals)]
 #[unsafe(link_section = ".rdata$zRSETW9")]
-pub(crate) static mut _stop__etw_kw: usize = 0;
+#[used]
+pub(crate) static _stop__etw_kw: crate::_details::EventMetadataPtr =
+    crate::_details::EventMetadataPtr(core::ptr::without_provenance(2));
 
 /// The ID of a provider group passed to
 /// [`LayerBuilder::with_provider_group`](crate::LayerBuilder::with_provider_group).
@@ -33,8 +39,9 @@ struct Win32SystemTime {
     st: [u16; 8],
 }
 
-impl From<time::CivilTime> for Win32SystemTime {
-    fn from(value: time::CivilTime) -> Self {
+impl From<time::Timestamp> for Win32SystemTime {
+    fn from(timestamp: time::Timestamp) -> Self {
+        let value = time::CivilTime::from(timestamp);
         Win32SystemTime {
             st: [
                 value.year as u16,
@@ -48,6 +55,11 @@ impl From<time::CivilTime> for Win32SystemTime {
             ],
         }
     }
+}
+
+#[inline]
+fn activity_guid(id: &[u8; 16]) -> Option<tracelogging_dynamic::Guid> {
+    non_empty_activity_id(id).map(tracelogging_dynamic::Guid::from_bytes_le)
 }
 
 impl AddFieldAndValue for &'_ mut tracelogging_dynamic::EventBuilder {
@@ -112,8 +124,16 @@ impl<Mode: OutputMode> crate::native::ProviderTraits for Provider<Mode> {
         true
     }
 
-    fn is_valid_provider(_provider_name: &str) -> Result<(), EtwError> {
-        Ok(())
+    fn is_valid_provider(provider_name: &str) -> Result<(), EtwError> {
+        if provider_name.is_empty() || provider_name.contains('\0') {
+            Err(EtwError::InvalidProviderNameCharacters(
+                provider_name.to_string(),
+            ))
+        } else if provider_name.len() >= 32768 {
+            Err(EtwError::TooManyCharacters(provider_name.len()))
+        } else {
+            Ok(())
+        }
     }
 
     fn is_valid_group(_provider_name: &str, value: &ProviderGroupId) -> Result<(), EtwError> {
@@ -191,7 +211,7 @@ impl<Mode: OutputMode> super::EventWriter<NormalOutput> for Provider<Mode> {
         event_tag: u32,
         context: &super::EventContext,
     ) {
-        context.with_builder(|mut eb| {
+        context.with_builder(|eb| {
             eb.reset(
                 data.name(),
                 Self::map_level(&data.level()),
@@ -209,7 +229,7 @@ impl<Mode: OutputMode> super::EventWriter<NormalOutput> for Provider<Mode> {
 
             for f in data.fields() {
                 <&mut EventBuilder as AddFieldAndValue>::add_field_value(
-                    &mut eb.deref_mut(),
+                    &mut &mut *eb,
                     &FieldAndValue {
                         field_name: f.field,
                         value: &f.value,
@@ -217,33 +237,21 @@ impl<Mode: OutputMode> super::EventWriter<NormalOutput> for Provider<Mode> {
                 );
             }
 
-            let act = tracelogging_dynamic::Guid::from_bytes_le(data.activity_id());
-            let related = tracelogging_dynamic::Guid::from_bytes_le(data.related_activity_id());
-            let _ = eb.write(
-                &self.get_provider(),
-                if data.activity_id()[0] != 0 {
-                    Some(&act)
-                } else {
-                    None
-                },
-                if data.related_activity_id()[0] != 0 {
-                    Some(&related)
-                } else {
-                    None
-                },
-            );
+            let act = activity_guid(data.activity_id());
+            let related = activity_guid(data.related_activity_id());
+            let _ = eb.write(&self.get_provider(), act.as_ref(), related.as_ref());
         });
     }
 
     fn span_stop_in_context(
         self: Pin<&Self>,
-        start_stop_times: (time::CivilTime, time::CivilTime),
+        start_stop_times: (time::Timestamp, time::Timestamp),
         data: crate::layer::common::SpanRef,
         keyword: u64,
         event_tag: u32,
         context: &super::EventContext,
     ) {
-        context.with_builder(|mut eb| {
+        context.with_builder(|eb| {
             eb.reset(
                 data.name(),
                 Self::map_level(&data.level()),
@@ -261,7 +269,7 @@ impl<Mode: OutputMode> super::EventWriter<NormalOutput> for Provider<Mode> {
 
             for f in data.fields() {
                 <&mut EventBuilder as AddFieldAndValue>::add_field_value(
-                    &mut eb.deref_mut(),
+                    &mut &mut *eb,
                     &FieldAndValue {
                         field_name: f.field,
                         value: &f.value,
@@ -269,27 +277,15 @@ impl<Mode: OutputMode> super::EventWriter<NormalOutput> for Provider<Mode> {
                 );
             }
 
-            let act = tracelogging_dynamic::Guid::from_bytes_le(data.activity_id());
-            let related = tracelogging_dynamic::Guid::from_bytes_le(data.related_activity_id());
-            let _ = eb.write(
-                &self.get_provider(),
-                if data.activity_id()[0] != 0 {
-                    Some(&act)
-                } else {
-                    None
-                },
-                if data.related_activity_id()[0] != 0 {
-                    Some(&related)
-                } else {
-                    None
-                },
-            );
+            let act = activity_guid(data.activity_id());
+            let related = activity_guid(data.related_activity_id());
+            let _ = eb.write(&self.get_provider(), act.as_ref(), related.as_ref());
         });
     }
 
     fn write_record_in_context(
         self: Pin<&Self>,
-        timestamp: time::CivilTime,
+        timestamp: time::Timestamp,
         current_span: u64,
         parent_span: u64,
         event_name: &str,
@@ -301,25 +297,10 @@ impl<Mode: OutputMode> super::EventWriter<NormalOutput> for Provider<Mode> {
         context: &super::EventContext,
     ) {
         let activity_seed = *GLOBAL_ACTIVITY_SEED;
-        let mut activity_id: [u8; 16] = activity_seed;
-        activity_id[0] = if current_span != 0 {
-            let (_, half) = activity_id.split_at_mut(8);
-            half.copy_from_slice(&current_span.to_le_bytes());
-            1
-        } else {
-            0
-        };
+        let activity_id = activity_id_from_seed(activity_seed, current_span);
+        let related_activity_id = activity_id_from_seed(activity_seed, parent_span);
 
-        let mut related_activity_id: [u8; 16] = activity_seed;
-        related_activity_id[0] = if parent_span != 0 {
-            let (_, half) = related_activity_id.split_at_mut(8);
-            half.copy_from_slice(&parent_span.to_le_bytes());
-            1
-        } else {
-            0
-        };
-
-        context.with_builder(|mut eb| {
+        context.with_builder(|eb| {
             eb.reset(event_name, Self::map_level(level), keyword, event_tag);
             eb.opcode(Opcode::Info);
 
@@ -330,64 +311,29 @@ impl<Mode: OutputMode> super::EventWriter<NormalOutput> for Provider<Mode> {
                 0,
             );
 
-            event.record(&mut EventBuilderVisitorWrapper::from(eb.deref_mut()));
+            event.record(&mut EventBuilderVisitorWrapper::from(&mut *eb));
 
-            let act = tracelogging_dynamic::Guid::from_bytes_le(&activity_id);
-            let related = tracelogging_dynamic::Guid::from_bytes_le(&related_activity_id);
-            let _ = eb.write(
-                &self.get_provider(),
-                if activity_id[0] != 0 {
-                    Some(&act)
-                } else {
-                    None
-                },
-                if related_activity_id[0] != 0 {
-                    Some(&related)
-                } else {
-                    None
-                },
-            );
+            let act = activity_guid(&activity_id);
+            let related = activity_guid(&related_activity_id);
+            let _ = eb.write(&self.get_provider(), act.as_ref(), related.as_ref());
         });
     }
 }
 
-struct CommonSchemaPartCBuilder<'a> {
-    eb: &'a mut EventBuilder,
-}
-
-impl<'a> CommonSchemaPartCBuilder<'a> {
-    fn make_visitor(
-        eb: &'a mut EventBuilder,
-    ) -> EventBuilderVisitorWrapper<CommonSchemaPartCBuilder<'a>> {
-        EventBuilderVisitorWrapper::from(CommonSchemaPartCBuilder { eb })
-    }
-}
-
-impl AddFieldAndValue for CommonSchemaPartCBuilder<'_> {
-    fn add_field_value(&mut self, fv: &FieldAndValue) {
-        let mut field_name: &'static str = fv.field_name;
-
-        if field_name == "message" {
-            field_name = "Body";
-            assert!(matches!(fv.value, ValueTypes::v_str(_)));
-        }
-
-        <&mut EventBuilder as AddFieldAndValue>::add_field_value(
-            &mut self.eb,
-            &FieldAndValue {
-                field_name,
-                value: fv.value,
-            },
-        );
+impl super::common_schema::CommonSchemaBuilder for &'_ mut tracelogging_dynamic::EventBuilder {
+    #[inline]
+    fn add_csver(&mut self, value: u16) {
+        self.add_u16("__csver__", value, OutType::Signed, 0);
     }
 
-    fn add_str_value(&mut self, field_name: &'static str, value: &str) {
-        let field_name = if field_name == "message" {
-            "Body"
-        } else {
-            field_name
-        };
-        <&mut EventBuilder as AddFieldAndValue>::add_str_value(&mut self.eb, field_name, value);
+    #[inline]
+    fn add_struct(&mut self, name: &'static str, field_count: u8) {
+        tracelogging_dynamic::EventBuilder::add_struct(self, name, field_count, 0);
+    }
+
+    #[inline]
+    fn add_utf8_bytes(&mut self, name: &'static str, value: &[u8]) {
+        self.add_str8(name, value, OutType::Utf8, 0);
     }
 }
 
@@ -405,98 +351,28 @@ impl<Mode: OutputMode> super::EventWriter<CommonSchemaOutput> for Provider<Mode>
 
     fn span_stop_in_context(
         self: Pin<&Self>,
-        start_stop_times: (time::CivilTime, time::CivilTime),
+        start_stop_times: (time::Timestamp, time::Timestamp),
         data: crate::layer::common::SpanRef,
         keyword: u64,
         event_tag: u32,
         context: &super::EventContext,
     ) {
-        context.with_builder(|mut eb| {
-            let span_strings = data.span_strings();
-            eb.reset(
-                data.name(),
-                Self::map_level(&data.level()),
-                keyword,
-                event_tag,
-            );
+        let level = Self::map_level(&data.level());
+        context.with_builder(|eb| {
+            eb.reset(data.name(), level, keyword, event_tag);
             eb.opcode(Opcode::Info);
-
-            // Promoting values from PartC to PartA extensions is apparently just a draft spec
-            // and not necessary / supported by consumers.
-            // let exts = json::extract_common_schema_parta_exts(attributes);
-
-            eb.add_u16("__csver__", 0x0401, OutType::Signed, 0);
-            eb.add_struct("PartA", 2 /* + exts.len() as u8*/, 0);
-            {
-                let stop_time = time::to_rfc3339(start_stop_times.1);
-                eb.add_str8("time", stop_time.as_str(), OutType::Utf8, 0);
-
-                eb.add_struct("ext_dt", 2, 0);
-                {
-                    eb.add_str8("traceId", span_strings.trace_id, OutType::Utf8, 0);
-                    eb.add_str8("spanId", span_strings.span_id, OutType::Utf8, 0);
-                }
-            }
-
-            // if !span_data.links.is_empty() {
-            //     self.add_struct("PartB", 5, 0);
-            //     {
-            //         self.add_str8("_typeName", "SpanLink", OutType::Utf8, 0);
-            //         self.add_str8("fromTraceId", &traceId, OutType::Utf8, 0);
-            //         self.add_str8("fromSpanId", &spanId, OutType::Utf8, 0);
-            //         self.add_str8("toTraceId", "SpanLink", OutType::Utf8, 0);
-            //         self.add_str8("toSpanId", "SpanLink", OutType::Utf8, 0);
-            //     }
-            // }
-
-            let partb_field_count = 3 + if span_strings.parent_span_id().is_some() {
-                1
-            } else {
-                0
-            };
-
-            eb.add_struct("PartB", partb_field_count, 0);
-            {
-                eb.add_str8("_typeName", "Span", OutType::Utf8, 0);
-
-                if let Some(pid) = span_strings.parent_span_id() {
-                    eb.add_str8("parentId", pid, OutType::Utf8, 0);
-                }
-
-                eb.add_str8("name", data.name(), OutType::Utf8, 0);
-
-                eb.add_str8(
-                    "startTime",
-                    time::to_rfc3339(start_stop_times.0).as_str(),
-                    OutType::Utf8,
-                    0,
-                );
-            }
-
-            let partc_field_count = data.field_count() as u8;
-
-            eb.add_struct("PartC", partc_field_count, 0);
-            {
-                let mut pfv = CommonSchemaPartCBuilder { eb: eb.deref_mut() };
-
-                for f in data.fields() {
-                    <CommonSchemaPartCBuilder<'_> as AddFieldAndValue>::add_field_value(
-                        &mut pfv,
-                        &FieldAndValue {
-                            field_name: f.field,
-                            value: &f.value,
-                        },
-                    );
-                }
-            }
-
+            super::common_schema::write_common_schema_span_stop(
+                &mut &mut *eb,
+                start_stop_times,
+                data,
+            );
             let _ = eb.write(&self.get_provider(), None, None);
         });
     }
 
     fn write_record_in_context(
         self: Pin<&Self>,
-        timestamp: time::CivilTime,
+        timestamp: time::Timestamp,
         _current_span: u64,
         _parent_span: u64,
         event_name: &str,
@@ -508,49 +384,18 @@ impl<Mode: OutputMode> super::EventWriter<CommonSchemaOutput> for Provider<Mode>
         context: &super::EventContext,
     ) {
         // Format once; PartA time and PartB eventTime are the same instant.
-        let event_time = time::to_rfc3339(timestamp);
-        context.with_builder(|mut eb| {
-            eb.reset(event_name, Self::map_level(level), keyword, event_tag);
+        let event_time = time::to_rfc3339(timestamp.into());
+        let level = Self::map_level(level);
+        context.with_builder(|eb| {
+            eb.reset(event_name, level, keyword, event_tag);
             eb.opcode(Opcode::Info);
-
-            // Promoting values from PartC to PartA extensions is apparently just a draft spec
-            // and not necessary / supported by consumers.
-            // let exts = json::extract_common_schema_parta_exts(attributes);
-
-            eb.add_u16("__csver__", 0x0401, OutType::Signed, 0);
-            eb.add_struct(
-                "PartA",
-                1 + if span_strings.is_some() { 1 } else { 0 }, /* + exts.len() as u8*/
-                0,
+            super::common_schema::write_common_schema_record(
+                &mut &mut *eb,
+                event_time.as_str(),
+                event_name,
+                event,
+                span_strings,
             );
-            {
-                eb.add_str8("time", event_time.as_str(), OutType::Utf8, 0);
-
-                if let Some(span_strings) = span_strings {
-                    eb.add_struct("ext_dt", 2, 0);
-                    {
-                        eb.add_str8("traceId", span_strings.trace_id, OutType::Utf8, 0);
-                        eb.add_str8("spanId", span_strings.span_id, OutType::Utf8, 0);
-                    }
-                }
-            }
-
-            eb.add_struct("PartB", 3, 0);
-            {
-                eb.add_str8("_typeName", "Log", OutType::Utf8, 0);
-                eb.add_str8("name", event_name, OutType::Utf8, 0);
-
-                eb.add_str8("eventTime", event_time.as_str(), OutType::Utf8, 0);
-            }
-
-            let partc_field_count = event.fields().count() as u8;
-
-            eb.add_struct("PartC", partc_field_count, 0);
-            {
-                let mut visitor = CommonSchemaPartCBuilder::make_visitor(eb.deref_mut());
-                event.record(&mut visitor);
-            }
-
             let _ = eb.write(&self.get_provider(), None, None);
         });
     }

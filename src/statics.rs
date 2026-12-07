@@ -31,85 +31,106 @@ pub(crate) static GLOBAL_ACTIVITY_SEED: LazyLock<[u8; 16]> = LazyLock::new(|| {
     data
 });
 
+#[inline]
+pub(crate) fn activity_id_from_seed(mut seed: [u8; 16], span_id: u64) -> [u8; 16] {
+    if span_id != 0 {
+        seed[0] = 1;
+        seed[8..].copy_from_slice(&span_id.to_le_bytes());
+    } else {
+        seed[0] = 0;
+    }
+    seed
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[inline]
+pub(crate) fn non_empty_activity_id(id: &[u8; 16]) -> Option<&[u8; 16]> {
+    (id[0] != 0).then_some(id)
+}
+
 #[cfg(any(target_os = "windows", target_os = "linux"))]
-fn process_static_metadata() -> Box<[ParsedEventMetadata]> {
-    // The array of pointers are in a mutable section and can be sorted/deduped, but they are pointing to read-only static data
-
-    let start = &raw const crate::native::_start__etw_kw as *mut *const EventMetadata;
-    let stop = &raw const crate::native::_stop__etw_kw as *mut *const EventMetadata;
-
-    if start.is_null() {
+fn parse_metadata_pointers(mut raw_ptrs: Vec<*const EventMetadata>) -> Box<[ParsedEventMetadata]> {
+    raw_ptrs.retain(|ptr| !ptr.is_null());
+    if raw_ptrs.is_empty() {
         return Box::new([]);
     }
 
-    // SAFETY On Windows the start and stop entries are sentry values at the start and end of the linker section.
-    // Linux does not need these sentries.
-    #[cfg(target_os = "windows")]
-    let start = unsafe { start.add(1) };
-    // SAFETY The entries in the linker section are all pointers, we can guarantee that stop is a multiple of sizeof(void*) distance from start.
-    let stop_offset = unsafe { stop.offset_from(start) as usize };
+    // Remove duplicate pointers in the heap buffer without mutating the linker section.
+    raw_ptrs.sort_unstable_by_key(|ptr| ptr.addr());
+    raw_ptrs.dedup_by_key(|ptr| ptr.addr());
 
-    // SAFETY Start is not null and points to a valid static in memory (else the code wouldn't link),
-    // so we can guarantee we aren't making a reference to null here.
-    let events_slice = unsafe { &mut *core::ptr::slice_from_raw_parts_mut(start, stop_offset) };
-
-    if events_slice.is_empty() {
-        return Box::new([]);
-    }
-
-    // Sort spurious nulls to the end. This is comparing pointers as usize, not their pointed-to values.
-    events_slice.sort_unstable_by(|a, b| b.cmp(a));
-    if events_slice[0].is_null() {
-        return Box::new([]);
-    }
-
-    // Remove spurious duplicate pointers
-    let end_pos = events_slice.len();
-    let mut good_pos = 0;
-    while good_pos != end_pos - 1 {
-        if events_slice[good_pos] == events_slice[good_pos + 1] {
-            let mut next_pos = good_pos + 2;
-            while next_pos != end_pos {
-                if events_slice[next_pos].is_null() {
-                    break;
-                }
-                if events_slice[good_pos] != events_slice[next_pos] {
-                    good_pos += 1;
-                    events_slice[good_pos] = events_slice[next_pos];
-                }
-                next_pos += 1;
-            }
-            break;
-        }
-        if events_slice[good_pos + 1].is_null() {
-            break;
-        }
-        good_pos += 1;
-    }
-
-    // Explicitly set all the values at the end to null
-    let mut next_pos = good_pos + 1;
-    while next_pos != end_pos {
-        events_slice[next_pos] = core::ptr::null();
-        next_pos += 1;
-    }
-
-    let mut vec = Vec::with_capacity(good_pos + 1);
-    next_pos = 0;
-    while next_pos <= good_pos {
-        // SAFETY The above code as already validated that events_slice[0..good_pos] are non-null pointers
-        let next = unsafe { &*events_slice[next_pos] };
+    let mut vec = Vec::with_capacity(raw_ptrs.len());
+    for ptr in raw_ptrs {
+        // SAFETY: Non-null entries in the metadata section point to `'static EventMetadata`
+        // items emitted by `etw_event!`.
+        let next = unsafe { &*ptr };
         let identity_hash = HASHER.hash_one(&next.identity);
         vec.push(ParsedEventMetadata {
             identity_hash,
             meta: next,
         });
-        next_pos += 1;
     }
 
     let mut sorted = vec.into_boxed_slice();
     sorted.sort_unstable_by(|a, b| b.cmp(a));
     sorted
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), not(miri)))]
+fn process_static_metadata() -> Box<[ParsedEventMetadata]> {
+    use crate::_details::EventMetadataPtr;
+
+    let elem_size = core::mem::size_of::<EventMetadataPtr>();
+    let start_ptr = core::hint::black_box(&raw const crate::native::_start__etw_kw);
+    let stop_ptr = core::hint::black_box(&raw const crate::native::_stop__etw_kw);
+
+    let start_addr = start_ptr.expose_provenance();
+    let stop_addr = stop_ptr.expose_provenance();
+
+    if start_addr == 0 {
+        return Box::new([]);
+    }
+
+    // On Windows, the start and stop entries are sentry values at the start and end
+    // of the .rdata$zRSETW* subsections. Linux uses linker-synthesized section bounds.
+    #[cfg(target_os = "windows")]
+    let Some(start_addr) = start_addr.checked_add(elem_size) else {
+        return Box::new([]);
+    };
+
+    let Some(byte_len) = stop_addr.checked_sub(start_addr) else {
+        return Box::new([]);
+    };
+    debug_assert_eq!(byte_len % elem_size, 0);
+
+    let count = byte_len / elem_size;
+    if count == 0 {
+        return Box::new([]);
+    }
+
+    let mut raw_ptrs = Vec::with_capacity(count);
+    for i in 0..count {
+        let slot_addr = start_addr + i * elem_size;
+        // SAFETY: Every contribution in the linker section between start and stop is a
+        // pointer-aligned `EventMetadataPtr` (or pointer-aligned zero padding). Reading
+        // via exposed provenance avoids cross-object single-allocation provenance UB.
+        let slot = unsafe {
+            core::ptr::with_exposed_provenance::<EventMetadataPtr>(slot_addr).read_volatile()
+        };
+        if !slot.0.is_null() {
+            raw_ptrs.push(slot.0);
+        }
+    }
+
+    parse_metadata_pointers(raw_ptrs)
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), miri))]
+fn process_static_metadata() -> Box<[ParsedEventMetadata]> {
+    // Miri does not run a native linker to lay out custom link sections or synthesize
+    // `__start__etw_kw` / `__stop__etw_kw`.
+    let _ = parse_metadata_pointers;
+    Box::new([])
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -162,34 +183,11 @@ pub(crate) fn get_event_metadata(
     None
 }
 
-pub(crate) struct EventMetadataEnumerator {
-    current_index: usize,
-}
-
-impl FusedIterator for EventMetadataEnumerator {}
-
-impl Iterator for EventMetadataEnumerator {
-    type Item = &'static EventMetadata;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let metadata: &[ParsedEventMetadata] = &EVENT_METADATA;
-        if self.current_index >= metadata.len() {
-            return None;
-        }
-
-        let result = &metadata[self.current_index].meta;
-
-        self.current_index += 1;
-
-        Some(result)
-    }
-}
-
 #[allow(dead_code)]
 // Currently only used on Linux targets and the tests
-pub(crate) fn event_metadata() -> impl Iterator<Item = <EventMetadataEnumerator as Iterator>::Item>
-{
-    EventMetadataEnumerator { current_index: 0 }
+pub(crate) fn event_metadata() -> impl FusedIterator<Item = &'static EventMetadata> {
+    let metadata: &[ParsedEventMetadata] = &EVENT_METADATA;
+    metadata.iter().map(|entry| entry.meta)
 }
 
 // Only one test function can be compiled into the module at a time, since the statics the macro produces are global
@@ -234,9 +232,9 @@ mod test {
         etw_event!(name: "TestEventWithKeyword9", Level::WARN, 9, "An event with a name and keyword!");
         etw_event!(name: "TestEventWithKeyword10", Level::ERROR, 10, "An event with a name and keyword!");
 
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        #[cfg(all(any(target_os = "windows", target_os = "linux"), not(miri)))]
         let expected = 55;
-        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        #[cfg(any(not(any(target_os = "windows", target_os = "linux")), miri))]
         let expected = 0;
 
         let barrier = std::sync::Barrier::new(8);
@@ -256,5 +254,64 @@ mod test {
                 });
             }
         });
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn parse_metadata_filters_nulls_deduplicates_and_sorts_descending() {
+        use crate::_details::EventMetadata;
+        use tracing::callsite::DefaultCallsite;
+
+        static CALLSITE_A: DefaultCallsite = DefaultCallsite::new(&META_A);
+        static META_A: tracing::Metadata<'static> = tracing::Metadata::new(
+            "MetaA",
+            module_path!(),
+            Level::INFO,
+            Some(file!()),
+            Some(line!()),
+            Some(module_path!()),
+            tracing::field::FieldSet::new(&[], tracing_core::identify_callsite!(&CALLSITE_A)),
+            tracing::metadata::Kind::EVENT,
+        );
+        static ETW_A: EventMetadata = EventMetadata {
+            kw: 11,
+            identity: tracing_core::identify_callsite!(&CALLSITE_A),
+            event_tag: 1,
+        };
+
+        static CALLSITE_B: DefaultCallsite = DefaultCallsite::new(&META_B);
+        static META_B: tracing::Metadata<'static> = tracing::Metadata::new(
+            "MetaB",
+            module_path!(),
+            Level::WARN,
+            Some(file!()),
+            Some(line!()),
+            Some(module_path!()),
+            tracing::field::FieldSet::new(&[], tracing_core::identify_callsite!(&CALLSITE_B)),
+            tracing::metadata::Kind::EVENT,
+        );
+        static ETW_B: EventMetadata = EventMetadata {
+            kw: 22,
+            identity: tracing_core::identify_callsite!(&CALLSITE_B),
+            event_tag: 2,
+        };
+
+        assert!(super::parse_metadata_pointers(std::vec![]).is_empty());
+        assert!(
+            super::parse_metadata_pointers(std::vec![core::ptr::null(), core::ptr::null()])
+                .is_empty()
+        );
+
+        let parsed = super::parse_metadata_pointers(std::vec![
+            core::ptr::null(),
+            &ETW_A,
+            &ETW_B,
+            core::ptr::null(),
+            &ETW_A,
+            &ETW_B,
+        ]);
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed[0].identity_hash >= parsed[1].identity_hash);
+        assert_eq!(parsed.iter().map(|p| p.meta.kw).sum::<u64>(), 33);
     }
 }

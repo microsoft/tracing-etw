@@ -6,7 +6,7 @@ use core::{
 
 use crate::{
     layer::common,
-    native::{ContextWriter, EventContext, ProviderTraits},
+    native::{ContextWriter, EventContext},
     statics::get_event_metadata,
 };
 
@@ -176,24 +176,7 @@ where
         &self,
         metadata: &'static tracing::Metadata<'static>,
     ) -> tracing_core::Interest {
-        let etw_meta = get_event_metadata(&metadata.callsite());
-        let keyword = if let Some(meta) = etw_meta {
-            meta.kw
-        } else {
-            self.default_keyword
-        };
-
-        if crate::native::Provider::<OutMode>::supports_enable_callback() {
-            if self.provider.enabled(metadata.level(), keyword) {
-                tracing::subscriber::Interest::always()
-            } else {
-                tracing::subscriber::Interest::never()
-            }
-        } else {
-            // Returning "sometimes" means the enabled function will be called every time an event or span is created from the callsite.
-            // This will let us perform a global "is enabled" check each time.
-            tracing::subscriber::Interest::sometimes()
-        }
+        self.callsite_interest(metadata)
     }
 
     // Only called if register_callsite returned Interest::sometimes
@@ -583,5 +566,87 @@ mod tests {
             assert!(!subscriber.try_close(cloned));
         });
         assert!(subscriber.try_close(id));
+    }
+
+    #[test]
+    fn reentrant_event_and_span_emission_during_debug_formatting_does_not_panic() {
+        fn exercise<Mode: OutputMode + 'static>(subscriber: _EtwTracingSubscriber<Mode>)
+        where
+            crate::native::Provider<Mode>: crate::native::EventWriter<Mode>,
+        {
+            let empty_span_meta = tracing::callsite! {
+                name: "reentrant empty span",
+                kind: tracing::metadata::Kind::SPAN,
+                target: module_path!(),
+                level: tracing::Level::INFO,
+                fields:
+            }
+            .metadata();
+            let empty_event_meta = tracing::callsite! {
+                name: "reentrant empty event",
+                kind: tracing::metadata::Kind::EVENT,
+                target: module_path!(),
+                level: tracing::Level::INFO,
+                fields:
+            }
+            .metadata();
+            let outer_event_meta = tracing::callsite! {
+                name: "outer event",
+                kind: tracing::metadata::Kind::EVENT,
+                target: module_path!(),
+                level: tracing::Level::INFO,
+                fields: payload
+            }
+            .metadata();
+
+            struct ReentrantDebug<'a, Mode: OutputMode> {
+                subscriber: &'a _EtwTracingSubscriber<Mode>,
+                span_meta: &'static tracing::Metadata<'static>,
+                event_meta: &'static tracing::Metadata<'static>,
+            }
+
+            impl<Mode: OutputMode + 'static> core::fmt::Debug for ReentrantDebug<'_, Mode>
+            where
+                crate::native::Provider<Mode>: crate::native::EventWriter<Mode>,
+            {
+                fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                    let span_values = self.span_meta.fields().value_set(&[]);
+                    let inner_span =
+                        self.subscriber
+                            .new_span(&tracing_core::span::Attributes::new_root(
+                                self.span_meta,
+                                &span_values,
+                            ));
+                    self.subscriber.enter(&inner_span);
+                    let event_values = self.event_meta.fields().value_set(&[]);
+                    self.subscriber
+                        .event(&tracing::Event::new(self.event_meta, &event_values));
+                    self.subscriber.exit(&inner_span);
+                    assert!(self.subscriber.try_close(inner_span));
+                    f.write_str("reentrant ok")
+                }
+            }
+
+            let probe = ReentrantDebug {
+                subscriber: &subscriber,
+                span_meta: empty_span_meta,
+                event_meta: empty_event_meta,
+            };
+            subscriber.event(&tracing::Event::new(
+                outer_event_meta,
+                &tracing::valueset!(outer_event_meta.fields(), payload = ?probe),
+            ));
+        }
+
+        exercise(
+            crate::LayerBuilder::new("ReentrantNormal")
+                .build_subscriber()
+                .unwrap(),
+        );
+        exercise(
+            crate::LayerBuilder::new_common_schema_events("ReentrantCommonSchema")
+                .build_subscriber()
+                .unwrap(),
+        );
     }
 }

@@ -98,6 +98,19 @@ Breaking changes between released versions, and how to resolve them.
   0.32) and `opentelemetry` 0.33. Update those dependencies to matching versions
   so span contexts are found.
 - **Linux requires `eventheader` / `eventheader_dynamic` 0.5 or later.**
+- **Provider names and groups are validated more strictly.** The `build*`
+  methods now return `EtwError::InvalidProviderNameCharacters` for empty
+  provider names (and, on Windows, names containing NUL),
+  `EtwError::TooManyCharacters` for Windows names of 32 KB or more (previously
+  a panic) and Linux names of 234 characters or more, and
+  `EtwError::InvalidProviderGroupCharacters` for empty Linux provider groups.
+  Handle these errors or use a valid name.
+- **Event payloads changed in some edge cases.** A field whose `Debug`
+  implementation returns an error is now logged as an empty string instead of
+  being omitted. Common Schema events omit `ext_dt.traceId` when there is no
+  OpenTelemetry trace ID, omit `PartC` when there are no fields, and keep a
+  non-string `message` field as `message` rather than panicking. Update
+  consumers that relied on the previous payload shape.
 
 ## Development
 

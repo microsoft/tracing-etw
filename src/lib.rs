@@ -163,12 +163,11 @@
 //! - Event string fields are borrowed and copied directly into the event builder,
 //!   without an intermediate heap copy.
 //!
-//! - Logging a span allocates storage for the span's metadata and fields on the heap
-//!   so values can be updated during execution and logged when the span ends. Span
-//!   string and `Debug` fields are formatted on the stack first, then copied into an
-//!   exactly sized owned string. Field slices and owned strings are freed when the
-//!   span closes, while each of the 32 shards caches up to four released span-entry
-//!   allocations for reuse.
+//! - Logging a span stores up to four fields and strings up to 22 bytes inline inside
+//!   the span entry, with each of the 32 shards caching up to four released span-entry
+//!   allocations for reuse. Spans with more than four fields allocate a field slice on
+//!   the heap, and span string or `Debug` values longer than 22 bytes are formatted on
+//!   the stack first and copied into an exact-sized `Box<str>`, freed when the span closes.
 //!
 //! - When the first callsite is registered or checked (or when a provider is
 //!   created on Linux), this crate scans the binary for metadata left by the

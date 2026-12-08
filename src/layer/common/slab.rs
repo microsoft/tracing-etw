@@ -114,14 +114,9 @@ mod tests {
 
     fn insert(spans: &mut SpanMap) -> tracing::span::Id {
         let values = META.fields().value_set(&[]);
-        super::super::insert_span_data(
-            spans,
-            None,
-            1,
-            3,
-            PreparedSpanData::new(&tracing::span::Attributes::new_root(&META, &values)),
-            None,
-        )
+        let mut prepared =
+            PreparedSpanData::new(&tracing::span::Attributes::new_root(&META, &values));
+        super::super::insert_span_data(spans, None, 1, 3, &mut prepared, None)
     }
 
     #[test]

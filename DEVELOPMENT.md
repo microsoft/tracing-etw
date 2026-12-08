@@ -160,9 +160,11 @@ publication fast path and do not acquire a native lock on subsequent reads.
 
 Event string fields and formatted `Debug` values are copied directly into the
 native event builder from a 512-byte stack buffer, so they do not allocate
-unless longer. Span fields must be owned; they are formatted on the stack and
-copied once into an exactly sized allocation. Common Schema timestamps are
-formatted without allocating, once per event.
+unless longer. Span entries store up to four fields and strings up to 22 bytes
+inline; larger field sets spill to a heap slice, and longer span strings are
+formatted on the stack and copied once into an exact-sized `Box<str>`. Common
+Schema timestamps are formatted directly into inline ASCII storage without
+allocating, once per event.
 
 Normal output skips OpenTelemetry context lookups and ID formatting. Common
 Schema does not emit span start events; for events and span stops, it looks up

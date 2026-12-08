@@ -59,6 +59,16 @@ pub struct EventContext {
     builder: core::cell::OnceCell<core::cell::RefCell<LocalEventBuilder>>,
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+#[cold]
+#[inline(never)]
+fn with_fallback_builder<R>(f: impl FnOnce(&mut LocalEventBuilder) -> R) -> R {
+    // Reentrant tracing inside Debug/Display formatting cannot share the
+    // outer event builder without corrupting its in-progress buffers.
+    let mut fallback = LocalEventBuilder::new();
+    f(&mut fallback)
+}
+
 impl EventContext {
     pub(crate) const fn new() -> Self {
         Self {
@@ -68,6 +78,7 @@ impl EventContext {
     }
 
     #[cfg(any(windows, target_os = "linux"))]
+    #[inline]
     pub(crate) fn with_builder<R>(&self, f: impl FnOnce(&mut LocalEventBuilder) -> R) -> R {
         let cell = self
             .builder
@@ -75,10 +86,7 @@ impl EventContext {
         if let Ok(mut eb) = cell.try_borrow_mut() {
             f(&mut eb)
         } else {
-            // Reentrant tracing inside Debug/Display formatting cannot share the
-            // outer event builder without corrupting its in-progress buffers.
-            let mut fallback = LocalEventBuilder::new();
-            f(&mut fallback)
+            with_fallback_builder(f)
         }
     }
 }

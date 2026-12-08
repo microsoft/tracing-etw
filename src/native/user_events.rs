@@ -45,10 +45,10 @@ impl AddFieldAndValue for &'_ mut eventheader_dynamic::EventBuilder {
                 self.add_value(fv.field_name, *i, FieldFormat::SignedInt, 0);
             }
             ValueTypes::v_u128(u) => {
-                self.add_value(fv.field_name, u.to_le_bytes(), FieldFormat::Default, 0);
+                self.add_value(fv.field_name, *u, FieldFormat::Default, 0);
             }
             ValueTypes::v_i128(i) => {
-                self.add_value(fv.field_name, i.to_le_bytes(), FieldFormat::Default, 0);
+                self.add_value(fv.field_name, *i, FieldFormat::Default, 0);
             }
             ValueTypes::v_f64(f) => {
                 self.add_value(fv.field_name, *f, FieldFormat::Float, 0);
@@ -326,6 +326,8 @@ impl<Mode: OutputMode> super::EventWriter<NormalOutput> for Provider<Mode> {
 }
 
 impl super::common_schema::CommonSchemaBuilder for &'_ mut eventheader_dynamic::EventBuilder {
+    const SUPPORTS_BOOKMARK: bool = true;
+
     #[inline]
     fn add_csver(&mut self, value: u16) {
         self.add_value("__csver__", value, FieldFormat::SignedInt, 0);
@@ -334,6 +336,27 @@ impl super::common_schema::CommonSchemaBuilder for &'_ mut eventheader_dynamic::
     #[inline]
     fn add_struct(&mut self, name: &'static str, field_count: u8) {
         eventheader_dynamic::EventBuilder::add_struct(self, name, field_count, 0);
+    }
+
+    #[inline]
+    fn add_struct_with_bookmark(
+        &mut self,
+        name: &'static str,
+        initial_field_count: u8,
+        bookmark: &mut usize,
+    ) {
+        eventheader_dynamic::EventBuilder::add_struct_with_bookmark(
+            self,
+            name,
+            initial_field_count,
+            0,
+            bookmark,
+        );
+    }
+
+    #[inline]
+    fn set_struct_field_count(&mut self, bookmark: usize, field_count: u8) {
+        eventheader_dynamic::EventBuilder::set_struct_field_count(self, bookmark, field_count);
     }
 
     #[inline]
@@ -374,7 +397,7 @@ impl<Mode: OutputMode> super::EventWriter<CommonSchemaOutput> for Provider<Mode>
             super::common_schema::write_common_schema_span_stop(
                 &mut &mut *eb,
                 start_stop_times,
-                data,
+                &data,
             );
             let _ = eb.write(&es, None, None);
         });
@@ -467,6 +490,33 @@ mod tests {
                 span_id: *b"0123456789abcdef",
                 parent_span_id: None,
             }),
+        );
+
+        // Verify single-pass bookmarked PartC with mixed Empty/present fields.
+        let mixed_meta = tracing::callsite! {
+            name: "LinuxMixedEvent",
+            kind: tracing::metadata::Kind::EVENT,
+            target: module_path!(),
+            level: tracing::Level::INFO,
+            fields: a, empty, message
+        }
+        .metadata();
+        eb.reset("LinuxMixedEvent", 0);
+        eb.opcode(Opcode::Info);
+        super::super::common_schema::write_common_schema_record(
+            &mut &mut eb,
+            "2026-01-01T00:00:00Z",
+            "LinuxMixedEvent",
+            &tracing::Event::new(
+                mixed_meta,
+                &tracing::valueset!(
+                    mixed_meta.fields(),
+                    a = 1u64,
+                    empty = tracing::field::Empty,
+                    message = "hello"
+                ),
+            ),
+            None,
         );
     }
 }

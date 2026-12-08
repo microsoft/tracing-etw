@@ -173,24 +173,32 @@ fn civil_from_days(days: i64) -> (i64, u8, u8) {
 #[cfg(any(windows, target_os = "linux", test))]
 const RFC3339_CAPACITY: usize = 40;
 
-/// Formats UTC with Chrono-compatible automatic fractional-second precision.
-///
-/// Formats into inline storage so per-event timestamps do not allocate.
 #[cfg(any(windows, target_os = "linux", test))]
-pub(crate) fn to_rfc3339(ct: CivilTime) -> FormatBuffer<RFC3339_CAPACITY> {
+#[inline]
+const fn two_digits(n: u32) -> [u8; 2] {
+    [b'0' + (n / 10) as u8, b'0' + (n % 10) as u8]
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+#[inline]
+fn write_three_digits(buf: &mut [u8], pos: usize, n: u32) {
+    buf[pos] = b'0' + (n / 100) as u8;
+    let lo = two_digits(n % 100);
+    buf[pos + 1] = lo[0];
+    buf[pos + 2] = lo[1];
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+#[cold]
+#[inline(never)]
+fn to_rfc3339_extended_year(ct: CivilTime) -> FormatBuffer<RFC3339_CAPACITY> {
     let mut out = FormatBuffer::new();
-    if (0..=9_999).contains(&ct.year) {
-        write!(out, "{:04}", ct.year).expect("Writing a year to String failed");
-    } else {
-        write!(out, "{:+05}", ct.year).expect("Writing a year to String failed");
-    }
     write!(
         out,
-        "-{:02}-{:02}T{:02}:{:02}:{:02}",
-        ct.month, ct.day, ct.hour, ct.minute, ct.second
+        "{:+05}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        ct.year, ct.month, ct.day, ct.hour, ct.minute, ct.second
     )
     .expect("Writing a timestamp to String failed");
-
     if ct.nanosecond != 0 {
         if ct.nanosecond % 1_000_000 == 0 {
             write!(out, ".{:03}", ct.nanosecond / 1_000_000)
@@ -204,6 +212,69 @@ pub(crate) fn to_rfc3339(ct: CivilTime) -> FormatBuffer<RFC3339_CAPACITY> {
     out.write_str("+00:00")
         .expect("Writing a timestamp to String failed");
     out
+}
+
+/// Formats UTC with Chrono-compatible automatic fractional-second precision.
+///
+/// Formats directly into inline ASCII storage so per-event timestamps avoid
+/// `core::fmt` overhead and do not allocate.
+#[cfg(any(windows, target_os = "linux", test))]
+pub(crate) fn to_rfc3339(ct: CivilTime) -> FormatBuffer<RFC3339_CAPACITY> {
+    if !(0..=9_999).contains(&ct.year) {
+        return to_rfc3339_extended_year(ct);
+    }
+
+    let mut buf = [0u8; RFC3339_CAPACITY];
+    let y = ct.year as u32;
+    let y_hi = two_digits(y / 100);
+    let y_lo = two_digits(y % 100);
+    let mo = two_digits(ct.month as u32);
+    let dy = two_digits(ct.day as u32);
+    let hr = two_digits(ct.hour as u32);
+    let mn = two_digits(ct.minute as u32);
+    let sc = two_digits(ct.second as u32);
+
+    buf[0] = y_hi[0];
+    buf[1] = y_hi[1];
+    buf[2] = y_lo[0];
+    buf[3] = y_lo[1];
+    buf[4] = b'-';
+    buf[5] = mo[0];
+    buf[6] = mo[1];
+    buf[7] = b'-';
+    buf[8] = dy[0];
+    buf[9] = dy[1];
+    buf[10] = b'T';
+    buf[11] = hr[0];
+    buf[12] = hr[1];
+    buf[13] = b':';
+    buf[14] = mn[0];
+    buf[15] = mn[1];
+    buf[16] = b':';
+    buf[17] = sc[0];
+    buf[18] = sc[1];
+
+    let mut pos = 19;
+    if ct.nanosecond != 0 {
+        buf[pos] = b'.';
+        pos += 1;
+        write_three_digits(&mut buf, pos, ct.nanosecond / 1_000_000);
+        pos += 3;
+        let rem_us = ct.nanosecond % 1_000_000;
+        if rem_us != 0 {
+            write_three_digits(&mut buf, pos, rem_us / 1_000);
+            pos += 3;
+            let ns = rem_us % 1_000;
+            if ns != 0 {
+                write_three_digits(&mut buf, pos, ns);
+                pos += 3;
+            }
+        }
+    }
+
+    buf[pos..pos + 6].copy_from_slice(b"+00:00");
+    pos += 6;
+    FormatBuffer::from_inline_ascii(buf, pos)
 }
 
 #[cfg(test)]

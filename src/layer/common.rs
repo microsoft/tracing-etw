@@ -4,7 +4,7 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering, fence},
 };
 extern crate alloc;
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 
 use crate::{
     native::{EventWriter, OutputMode, time::Timestamp},
@@ -12,7 +12,7 @@ use crate::{
     sync::RwLock,
     values::{
         ValueTypes,
-        span_values::{FieldValueIndex, SpanValueVisitor, update_span_value},
+        span_values::{DeferredSpanFields, SpanField, SpanFields, SpanValueVisitor},
     },
 };
 
@@ -141,7 +141,7 @@ pub(crate) type OtelSpanStrings = SpanStrings;
 // Data created by this crate for a span.
 // Exists for the lifetime of the span.
 struct SpanData {
-    fields: Box<[FieldValueIndex]>,
+    fields: SpanFields,
     ids: SpanIds,
     activity_id: [u8; 16], // if set, byte 0 is 1 and 64-bit span ID in the lower 8 bytes
     related_activity_id: [u8; 16], // if set, byte 0 is 1 and 64-bit parent span ID in the lower 8 bytes
@@ -258,7 +258,7 @@ impl SpanRef<'_> {
         &self.data.related_activity_id
     }
 
-    pub(crate) fn fields(&self) -> impl Iterator<Item = &FieldValueIndex> {
+    pub(crate) fn fields(&self) -> impl Iterator<Item = &SpanField> {
         self.data.fields.iter()
     }
 
@@ -283,19 +283,19 @@ pub(crate) fn create_span_data_for_new_span(
     parent: Option<&tracing::span::Id>,
     shard: usize,
 ) -> tracing::span::Id {
-    let data = PreparedSpanData::new(attrs);
+    let mut data = PreparedSpanData::new(attrs);
     let parent_key = parent.map(|id| (subscriber_id, id.clone()));
     let parent = parent_key.as_ref().map(SpanLookup::new);
     with_span_shards(
         &SPAN_DATA,
         shard,
         parent.map(SpanLookup::shard_index),
-        |spans, parents| insert_span_data(spans, parents, subscriber_id, shard, data, parent),
+        |spans, parents| insert_span_data(spans, parents, subscriber_id, shard, &mut data, parent),
     )
 }
 
 struct PreparedSpanData {
-    fields: Box<[FieldValueIndex]>,
+    fields: SpanFields,
     metadata: &'static tracing_core::Metadata<'static>,
     activity_seed: [u8; 16],
 }
@@ -303,45 +303,44 @@ struct PreparedSpanData {
 impl PreparedSpanData {
     fn new(attrs: &tracing::span::Attributes<'_>) -> Self {
         let metadata = attrs.metadata();
-        let n = metadata.fields().len();
-        let mut v: Vec<FieldValueIndex> = Vec::with_capacity(n);
-        v.resize_with(n, Default::default);
-
-        let mut i = 0;
-        for field in metadata.fields().iter() {
-            v[i].field = field.name();
-            v[i].value = ValueTypes::None;
-            v[i].sort_index = i as u8;
-            i += 1;
+        let mut fields = SpanFields::from_metadata(metadata);
+        if !fields.is_empty() {
+            attrs.values().record(&mut SpanValueVisitor {
+                record: |name, mut value| fields.update(name, &mut value),
+            });
         }
-
-        let mut indexes: [u8; 32] = [
-            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-            24, 25, 26, 27, 28, 29, 30, 31,
-        ];
-
-        indexes[0..n].sort_by_key(|idx| v[v[*idx as usize].sort_index as usize].field);
-
-        i = 0;
-        for f in &mut v {
-            f.sort_index = indexes[i];
-            i += 1;
-        }
-
-        attrs.values().record(&mut SpanValueVisitor {
-            record: |name, mut value| update_span_value(&mut v, name, &mut value),
-        });
         Self {
-            fields: v.into_boxed_slice(),
+            fields,
             metadata,
             activity_seed: *GLOBAL_ACTIVITY_SEED,
         }
     }
 
-    fn finish(self, id: &tracing::span::Id, parent: Option<&tracing::span::Id>) -> SpanData {
+    #[inline]
+    fn write_into(
+        &mut self,
+        dst: &mut SpanData,
+        id: &tracing::span::Id,
+        parent: Option<&tracing::span::Id>,
+    ) -> SpanIds {
+        let parent_span_id = parent.map_or(0, |id| id.into_u64());
+        let ids = SpanIds {
+            span_id: id.into_non_zero_u64(),
+            parent_span_id: NonZeroU64::new(parent_span_id),
+        };
+        self.fields.move_into(&mut dst.fields);
+        dst.activity_id = activity_id_from_seed(self.activity_seed, id.into_u64());
+        dst.related_activity_id = activity_id_from_seed(self.activity_seed, parent_span_id);
+        dst.start_time = Timestamp::UNIX_EPOCH;
+        dst.metadata = self.metadata;
+        dst.ids = ids;
+        ids
+    }
+
+    fn finish(&mut self, id: &tracing::span::Id, parent: Option<&tracing::span::Id>) -> SpanData {
         let parent_span_id = parent.map_or(0, |id| id.into_u64());
         SpanData {
-            fields: self.fields,
+            fields: core::mem::take(&mut self.fields),
             activity_id: activity_id_from_seed(self.activity_seed, id.into_u64()),
             related_activity_id: activity_id_from_seed(self.activity_seed, parent_span_id),
             start_time: Timestamp::UNIX_EPOCH,
@@ -384,12 +383,12 @@ fn insert_span_data(
     parents: Option<&mut SpanMap>,
     subscriber_id: u64,
     shard: usize,
-    data: PreparedSpanData,
+    data: &mut PreparedSpanData,
     parent: Option<SpanLookup<'_>>,
 ) -> tracing::span::Id {
     let id = spans.next_id(shard);
     let key = (subscriber_id, id.clone());
-    let data = data.finish(&id, parent.map(|lookup| &lookup.key.1));
+    let parent_id = parent.map(|lookup| &lookup.key.1);
     let retained_parent = if let Some(parent) = parent {
         if let Some(parent_data) = parent.get(parents.unwrap_or(&mut *spans)) {
             retain_span_entry(parent_data);
@@ -400,22 +399,25 @@ fn insert_span_data(
     } else {
         None
     };
-    let context = SpanContext {
-        ids: data.ids,
-        metadata: data.metadata,
-    };
+    let metadata = data.metadata;
     let data = if let Some(mut cached) = spans.free.pop() {
         let entry = Arc::get_mut(&mut cached).expect("Cached span entry was still shared");
-        *entry
+        let dst = entry
             .data
             .get_mut()
-            .expect("Cached span payload was poisoned") = data;
+            .expect("Cached span payload was poisoned");
+        let ids = data.write_into(dst, &id, parent_id);
         entry.key = key;
-        entry.context = context;
+        entry.context = SpanContext { ids, metadata };
         entry.retained_parent = retained_parent;
         *entry.references.get_mut() = 1;
         cached
     } else {
+        let data = data.finish(&id, parent_id);
+        let context = SpanContext {
+            ids: data.ids,
+            metadata,
+        };
         Arc::new(SpanEntry {
             key,
             context,
@@ -481,7 +483,7 @@ fn release_span_lookup(lookup: SpanLookup<'_>) -> bool {
 struct ReleasedSpan {
     parent: Option<SpanKey>,
     _entry: Option<Arc<SpanEntry>>,
-    _fields: Box<[FieldValueIndex]>,
+    _fields: DeferredSpanFields,
 }
 
 fn release_span_entry(lookup: SpanLookup<'_>) -> Option<ReleasedSpan> {
@@ -513,7 +515,7 @@ fn release_span_from_map(spans: &mut SpanMap, lookup: SpanLookup<'_>) -> Option<
         if spans.free.len() < CACHED_ENTRIES_PER_SHARD {
             if let Some(unique) = Arc::get_mut(&mut removed) {
                 if let Some(data) = unique.data.get_mut() {
-                    let fields = core::mem::take(&mut data.fields);
+                    let fields = data.fields.take_deferred();
                     unique.retained_parent = None;
                     spans.free.push(removed);
                     return Some(ReleasedSpan {
@@ -527,7 +529,7 @@ fn release_span_from_map(spans: &mut SpanMap, lookup: SpanLookup<'_>) -> Option<
         Some(ReleasedSpan {
             parent,
             _entry: Some(removed),
-            _fields: Box::default(),
+            _fields: DeferredSpanFields::None,
         })
     } else {
         None
@@ -573,7 +575,7 @@ impl SpanUpdates {
 
     fn apply(&mut self, data: &mut SpanData) {
         for (name, value) in self.first.iter_mut().chain(self.remaining.iter_mut()) {
-            update_span_value(&mut data.fields, name, value);
+            data.fields.update(name, value);
         }
     }
 }
@@ -862,12 +864,12 @@ mod tests {
     fn entry_cache_is_bounded_and_reinitializes_released_payloads() {
         fn data(value: u64) -> PreparedSpanData {
             PreparedSpanData {
-                fields: alloc::vec![FieldValueIndex {
-                    field: "value",
-                    value: ValueTypes::v_u64(value),
-                    sort_index: 0,
-                }]
-                .into_boxed_slice(),
+                fields: SpanFields::single_for_test(
+                    "value",
+                    ValueTypes::v_str(crate::values::SpanStr::Owned(
+                        alloc::format!("long-owned-string-value-{value}").into_boxed_str(),
+                    )),
+                ),
                 activity_seed: [1; 16],
                 metadata: &META,
             }
@@ -875,14 +877,19 @@ mod tests {
         let mut spans = SpanMap::new();
         let mut keys = Vec::new();
         for _ in 0..CACHED_ENTRIES_PER_SHARD + 2 {
-            let id = insert_span_data(&mut spans, None, 1, 0, data(17), None);
+            let mut prepared = data(17);
+            let id = insert_span_data(&mut spans, None, 1, 0, &mut prepared, None);
             keys.push((1, id));
         }
         for key in &keys {
             let released = release_span_from_map(&mut spans, SpanLookup::new(key)).unwrap();
             assert!(spans.free.len() <= CACHED_ENTRIES_PER_SHARD);
             if released._entry.is_none() {
-                assert!(matches!(released._fields[0].value, ValueTypes::v_u64(17)));
+                assert!(matches!(
+                    &released._fields,
+                    DeferredSpanFields::InlineOwned { _strings: [Some(s), ..] }
+                        if &**s == "long-owned-string-value-17"
+                ));
             }
         }
         assert_eq!(spans.free.len(), CACHED_ENTRIES_PER_SHARD);
@@ -893,7 +900,8 @@ mod tests {
                 .all(|entry| entry.data.read().fields.is_empty())
         );
         let pointer = Arc::as_ptr(spans.free.last().unwrap());
-        let id = insert_span_data(&mut spans, None, 2, 0, data(23), None);
+        let mut prepared = data(23);
+        let id = insert_span_data(&mut spans, None, 2, 0, &mut prepared, None);
         let key = (2, id);
         let entry = &spans[&key];
         assert_eq!(Arc::as_ptr(entry), pointer);
@@ -901,8 +909,8 @@ mod tests {
         assert_eq!(entry.key, key);
         assert_eq!(entry.references.load(Ordering::Relaxed), 1);
         assert!(matches!(
-            entry.data.read().fields[0].value,
-            ValueTypes::v_u64(23)
+            &entry.data.read().fields[0].value,
+            ValueTypes::v_str(s) if s == "long-owned-string-value-23"
         ));
 
         let memory_borrow = Arc::clone(entry);
@@ -913,22 +921,24 @@ mod tests {
                 .iter()
                 .any(|entry| Arc::ptr_eq(entry, &memory_borrow))
         );
-        let id = insert_span_data(&mut spans, None, 2, 0, data(31), None);
+        let mut prepared = data(31);
+        let id = insert_span_data(&mut spans, None, 2, 0, &mut prepared, None);
         let key = (2, id);
         assert!(!Arc::ptr_eq(&spans[&key], &memory_borrow));
         assert!(matches!(
-            memory_borrow.data.read().fields[0].value,
-            ValueTypes::v_u64(23)
+            &memory_borrow.data.read().fields[0].value,
+            ValueTypes::v_str(s) if s == "long-owned-string-value-23"
         ));
         assert!(matches!(
-            spans[&key].data.read().fields[0].value,
-            ValueTypes::v_u64(31)
+            &spans[&key].data.read().fields[0].value,
+            ValueTypes::v_str(s) if s == "long-owned-string-value-31"
         ));
         drop(release_span_from_map(&mut spans, SpanLookup::new(&key)).unwrap());
 
         #[cfg(feature = "std")]
         {
-            let id = insert_span_data(&mut spans, None, 2, 0, data(37), None);
+            let mut prepared = data(37);
+            let id = insert_span_data(&mut spans, None, 2, 0, &mut prepared, None);
             let key = (2, id);
             let entry = Arc::clone(&spans[&key]);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

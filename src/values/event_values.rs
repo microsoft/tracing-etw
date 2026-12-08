@@ -11,6 +11,10 @@ pub(crate) const MAX_STRUCT_FIELDS: u8 = 127;
 // Counts present fields in `event` without formatting Debug/Display payloads, capped at 127.
 #[allow(dead_code)]
 pub(crate) fn count_event_fields(event: &tracing::Event<'_>) -> u8 {
+    if event.metadata().fields().is_empty() {
+        return 0;
+    }
+
     struct FieldCounter(u8);
 
     impl field::Visit for FieldCounter {

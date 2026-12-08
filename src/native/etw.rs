@@ -73,10 +73,10 @@ impl AddFieldAndValue for &'_ mut tracelogging_dynamic::EventBuilder {
                 self.add_i64(fv.field_name, *i, OutType::Default, 0);
             }
             ValueTypes::v_u128(u) => {
-                self.add_binary(fv.field_name, u.to_le_bytes(), OutType::Default, 0);
+                self.add_binary(fv.field_name, u, OutType::Default, 0);
             }
             ValueTypes::v_i128(i) => {
-                self.add_binary(fv.field_name, i.to_le_bytes(), OutType::Default, 0);
+                self.add_binary(fv.field_name, i, OutType::Default, 0);
             }
             ValueTypes::v_f64(f) => {
                 self.add_f64(fv.field_name, *f, OutType::Default, 0);
@@ -364,7 +364,7 @@ impl<Mode: OutputMode> super::EventWriter<CommonSchemaOutput> for Provider<Mode>
             super::common_schema::write_common_schema_span_stop(
                 &mut &mut *eb,
                 start_stop_times,
-                data,
+                &data,
             );
             let _ = eb.write(&self.get_provider(), None, None);
         });

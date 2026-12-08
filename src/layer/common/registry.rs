@@ -104,47 +104,55 @@ pub(crate) fn create_span_data_for_new_span(
     id: &tracing::span::Id,
     parent: Option<&tracing::span::Id>,
 ) {
-    let data = PreparedSpanData::new(attrs).finish(id, parent);
+    let mut data = PreparedSpanData::new(attrs);
     let key = (subscriber_id, id.clone());
     let lookup = SpanLookup::new(&key);
     let parent_key = parent.map(|parent| (subscriber_id, parent.clone()));
-    let parent = parent_key.as_ref().map(SpanLookup::new);
-    let unused = with_span_shards(
+    let parent_lookup = parent_key.as_ref().map(SpanLookup::new);
+    with_span_shards(
         &SPAN_DATA,
         lookup.shard_index(),
-        parent.map(SpanLookup::shard_index),
-        |spans, parents| insert_span_data(spans, parents, lookup, data, parent),
+        parent_lookup.map(SpanLookup::shard_index),
+        |spans, parents| {
+            insert_span_data(spans, parents, lookup, &mut data, id, parent, parent_lookup)
+        },
     );
-    drop(unused);
+    drop(data);
 }
 
 fn insert_span_data(
     spans: &mut RegistryShard,
     parents: Option<&mut RegistryShard>,
     lookup: SpanLookup<'_>,
-    data: SpanData,
+    data: &mut PreparedSpanData,
+    id: &tracing::span::Id,
+    parent_id: Option<&tracing::span::Id>,
     parent: Option<SpanLookup<'_>>,
-) -> Option<SpanData> {
+) {
     if let Some(existing) = lookup.get_mut(spans) {
         // Multiple exporter layers can observe the same registry span.
         existing.retain();
-        return Some(data);
+        return;
     }
     let retained_parent = parent.and_then(|parent| {
         let data = parent.get_mut(parents.unwrap_or(&mut *spans))?;
         data.retain();
         Some(parent.key.1.clone())
     });
-    let ids = data.ids;
-    let payload = match spans.free.pop() {
+    let (ids, payload) = match spans.free.pop() {
         Some(mut cached) => {
-            // Cached payloads are unique and their fields were already taken.
-            *Arc::get_mut(&mut cached)
+            // Cached payloads are unique and their fields were already cleared.
+            let dst = Arc::get_mut(&mut cached)
                 .and_then(RwLock::get_mut)
-                .expect("Cached span payload was still shared") = data;
-            cached
+                .expect("Cached span payload was still shared");
+            let ids = data.write_into(dst, id, parent_id);
+            (ids, cached)
         }
-        None => Arc::new(RwLock::new(data)),
+        None => {
+            let finished = data.finish(id, parent_id);
+            let ids = finished.ids;
+            (ids, Arc::new(RwLock::new(finished)))
+        }
     };
     match lookup.entry(spans) {
         RawEntryMut::Vacant(entry) => {
@@ -158,7 +166,6 @@ fn insert_span_data(
                     retained_parent,
                 },
             );
-            None
         }
         RawEntryMut::Occupied(_) => {
             unreachable!("Span became occupied while its shard was locked")
@@ -169,7 +176,7 @@ fn insert_span_data(
 // Keeps released allocations alive until the shard lock is dropped.
 struct ReleasedPayload {
     _payload: Option<Arc<RwLock<SpanData>>>,
-    _fields: Box<[FieldValueIndex]>,
+    _fields: DeferredSpanFields,
 }
 
 fn recycle_payload(
@@ -179,7 +186,7 @@ fn recycle_payload(
     if free.len() < CACHED_ENTRIES_PER_SHARD {
         // A concurrent enter/exit may still hold a clone; only reuse unique payloads.
         if let Some(data) = Arc::get_mut(&mut payload).and_then(RwLock::get_mut) {
-            let fields = core::mem::take(&mut data.fields);
+            let fields = data.fields.take_deferred();
             free.push(payload);
             return ReleasedPayload {
                 _payload: None,
@@ -189,7 +196,7 @@ fn recycle_payload(
     }
     ReleasedPayload {
         _payload: Some(payload),
-        _fields: Box::default(),
+        _fields: DeferredSpanFields::None,
     }
 }
 

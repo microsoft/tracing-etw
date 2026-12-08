@@ -161,11 +161,15 @@ impl core::cmp::Ord for ParsedEventMetadata {
     }
 }
 
+#[inline]
 pub(crate) fn get_event_metadata(
     id: &tracing::callsite::Identifier,
 ) -> Option<&'static crate::_details::EventMetadata> {
-    let identity_hash = HASHER.hash_one(id);
     let metadata: &[ParsedEventMetadata] = &EVENT_METADATA;
+    if metadata.is_empty() {
+        return None;
+    }
+    let identity_hash = HASHER.hash_one(id);
     let idx = metadata.partition_point(|other| other.identity_hash > identity_hash);
     let mut cur = idx;
     while cur < metadata.len() {

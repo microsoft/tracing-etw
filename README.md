@@ -105,6 +105,8 @@ Breaking changes between released versions, and how to resolve them.
   a panic) and Linux names of 234 characters or more, and
   `EtwError::InvalidProviderGroupCharacters` for empty Linux provider groups.
   Handle these errors or use a valid name.
+- **Common Schema `__csver__` is an unsigned 16-bit integer on both platforms.**
+  Update decoders that expect a signed field or a 32-bit Linux payload.
 - **Event payloads changed in some edge cases.** A field whose `Debug`
   implementation returns an error is now logged as an empty string instead of
   being omitted. Common Schema events omit `ext_dt.traceId` when there is no

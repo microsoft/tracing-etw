@@ -27,6 +27,10 @@ pub struct EventMetadataPtr(pub *const EventMetadata);
 
 impl EventMetadataPtr {
     pub const NONE: Self = Self(core::ptr::null());
+    #[cfg(windows)]
+    pub(crate) const START: Self = Self(core::ptr::without_provenance(1));
+    #[cfg(windows)]
+    pub(crate) const STOP: Self = Self(core::ptr::without_provenance(2));
 }
 
 // SAFETY: `EventMetadata` is `Sync` and pointers stored in `EventMetadataPtr`

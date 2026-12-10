@@ -16,10 +16,11 @@ use crate::{
 // for each step to return identical values. Whether those values are predictable
 // or consistent across processes is unimportant.
 static HASHER: ahash::RandomState = ahash::RandomState::with_seeds(
-        17_616_942_133_695_121_499,
-        9_565_839_503_509_016_163,
-        2_756_528_679_765_226_774,
-        228_784_672_216_536_063);
+    17_616_942_133_695_121_499,
+    9_565_839_503_509_016_163,
+    2_756_528_679_765_226_774,
+    228_784_672_216_536_063,
+);
 
 pub(crate) static GLOBAL_ACTIVITY_SEED: LazyLock<[u8; 16]> = LazyLock::new(|| {
     let now = crate::native::time::Timestamp::now().unix_nanoseconds() as u128;
@@ -50,7 +51,17 @@ pub(crate) fn non_empty_activity_id(id: &[u8; 16]) -> Option<&[u8; 16]> {
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 fn parse_metadata_pointers(mut raw_ptrs: Vec<*const EventMetadata>) -> Box<[ParsedEventMetadata]> {
-    raw_ptrs.retain(|ptr| !ptr.is_null());
+    raw_ptrs.retain(|ptr| {
+        #[cfg(windows)]
+        {
+            use crate::_details::EventMetadataPtr;
+            // Other linked copies of the crate can contribute boundaries inside our range.
+            if *ptr == EventMetadataPtr::START.0 || *ptr == EventMetadataPtr::STOP.0 {
+                return false;
+            }
+        }
+        !ptr.is_null()
+    });
     if raw_ptrs.is_empty() {
         return Box::new([]);
     }
@@ -61,8 +72,8 @@ fn parse_metadata_pointers(mut raw_ptrs: Vec<*const EventMetadata>) -> Box<[Pars
 
     let mut vec = Vec::with_capacity(raw_ptrs.len());
     for ptr in raw_ptrs {
-        // SAFETY: Non-null entries in the metadata section point to `'static EventMetadata`
-        // items emitted by `etw_event!`.
+        // SAFETY: After filtering padding and boundaries, only the `'static EventMetadata`
+        // pointers emitted by `etw_event!` remain.
         let next = unsafe { &*ptr };
         let identity_hash = HASHER.hash_one(&next.identity);
         vec.push(ParsedEventMetadata {
@@ -92,7 +103,7 @@ fn process_static_metadata() -> Box<[ParsedEventMetadata]> {
     }
 
     // On Windows, the start and stop entries are sentry values at the start and end
-    // of the .rdata$zRSETW* subsections. Linux uses linker-synthesized section bounds.
+    // of the .rdata$zRSETW_v1* subsections. Linux uses linker-synthesized section bounds.
     #[cfg(target_os = "windows")]
     let Some(start_addr) = start_addr.checked_add(elem_size) else {
         return Box::new([]);
@@ -117,9 +128,7 @@ fn process_static_metadata() -> Box<[ParsedEventMetadata]> {
         let slot = unsafe {
             core::ptr::with_exposed_provenance::<EventMetadataPtr>(slot_addr).read_volatile()
         };
-        if !slot.0.is_null() {
-            raw_ptrs.push(slot.0);
-        }
+        raw_ptrs.push(slot.0);
     }
 
     parse_metadata_pointers(raw_ptrs)
@@ -317,5 +326,35 @@ mod test {
         assert_eq!(parsed.len(), 2);
         assert!(parsed[0].identity_hash >= parsed[1].identity_hash);
         assert_eq!(parsed.iter().map(|p| p.meta.kw).sum::<u64>(), 33);
+    }
+
+    #[cfg(all(windows, not(miri)))]
+    #[test]
+    fn windows_metadata_ranges_do_not_overlap() {
+        use crate::_details::EventMetadataPtr;
+        use core::hint::black_box;
+
+        #[used]
+        #[unsafe(link_section = ".rdata$zRSETW0")]
+        static mut LEGACY_START: usize = 0;
+        #[used]
+        #[unsafe(link_section = ".rdata$zRSETW9")]
+        static mut LEGACY_STOP: usize = 0;
+
+        // Simulate another copy's boundaries falling inside the scanned range.
+        #[used]
+        #[unsafe(link_section = ".rdata$zRSETW_v1_5")]
+        static PEER_BOUNDARIES: [EventMetadataPtr; 2] =
+            [EventMetadataPtr::START, EventMetadataPtr::STOP];
+
+        let legacy_start = black_box(&raw const LEGACY_START).addr();
+        let legacy_stop = black_box(&raw const LEGACY_STOP).addr();
+        let start = black_box(&raw const crate::native::_start__etw_kw).addr();
+        let stop = black_box(&raw const crate::native::_stop__etw_kw).addr();
+        let peer = black_box(&raw const PEER_BOUNDARIES).addr();
+        assert!(legacy_start < legacy_stop);
+        assert!(legacy_stop < start || stop < legacy_start);
+        assert!(start < peer && peer + size_of_val(&PEER_BOUNDARIES) <= stop);
+        assert!(event_metadata().next().is_some());
     }
 }

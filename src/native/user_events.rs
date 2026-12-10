@@ -330,7 +330,7 @@ impl super::common_schema::CommonSchemaBuilder for &'_ mut eventheader_dynamic::
 
     #[inline]
     fn add_csver(&mut self, value: u16) {
-        self.add_value("__csver__", value, FieldFormat::SignedInt, 0);
+        self.add_value("__csver__", value, FieldFormat::Default, 0);
     }
 
     #[inline]

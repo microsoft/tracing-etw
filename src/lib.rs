@@ -285,7 +285,7 @@ macro_rules! etw_event {
 
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         #[cfg_attr(target_os = "linux", unsafe(link_section = "_etw_kw"))]
-        #[cfg_attr(target_os = "windows", unsafe(link_section = ".rdata$zRSETW5"))]
+        #[cfg_attr(target_os = "windows", unsafe(link_section = ".rdata$zRSETW_v1_5"))]
         #[used]
         static ETW_META_PTR: $crate::_details::EventMetadataPtr =
             $crate::_details::EventMetadataPtr(&ETW_META);

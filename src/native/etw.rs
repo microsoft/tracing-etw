@@ -13,20 +13,21 @@ use crate::{
     values::{event_values::*, *},
 };
 
-// Items within this .rdata section will be sorted alphabetically, thus the start is named with "0", the end "9", and each metadata "5".
+// Use a separate subsection prefix: 0.3 treats every non-null entry in its
+// .rdata$zRSETW0..9 range as metadata. COFF sorts start (0), entries (5), then stop (9).
 // Distinct non-zero sentry values prevent identical-COMDAT folding from merging the boundaries.
 #[cfg(not(miri))]
 #[allow(non_upper_case_globals)]
-#[unsafe(link_section = ".rdata$zRSETW0")]
+#[unsafe(link_section = ".rdata$zRSETW_v1_0")]
 #[used]
 pub(crate) static _start__etw_kw: crate::_details::EventMetadataPtr =
-    crate::_details::EventMetadataPtr(core::ptr::without_provenance(1));
+    crate::_details::EventMetadataPtr::START;
 #[cfg(not(miri))]
 #[allow(non_upper_case_globals)]
-#[unsafe(link_section = ".rdata$zRSETW9")]
+#[unsafe(link_section = ".rdata$zRSETW_v1_9")]
 #[used]
 pub(crate) static _stop__etw_kw: crate::_details::EventMetadataPtr =
-    crate::_details::EventMetadataPtr(core::ptr::without_provenance(2));
+    crate::_details::EventMetadataPtr::STOP;
 
 /// The ID of a provider group passed to
 /// [`LayerBuilder::with_provider_group`](crate::LayerBuilder::with_provider_group).
@@ -323,7 +324,7 @@ impl<Mode: OutputMode> super::EventWriter<NormalOutput> for Provider<Mode> {
 impl super::common_schema::CommonSchemaBuilder for &'_ mut tracelogging_dynamic::EventBuilder {
     #[inline]
     fn add_csver(&mut self, value: u16) {
-        self.add_u16("__csver__", value, OutType::Signed, 0);
+        self.add_u16("__csver__", value, OutType::Default, 0);
     }
 
     #[inline]

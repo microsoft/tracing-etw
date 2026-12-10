@@ -3,13 +3,13 @@ use tracing_subscriber::prelude::*;
 
 #[cfg(target_os = "windows")]
 #[used]
-#[unsafe(link_section = ".rdata$zRSETW5")]
+#[unsafe(link_section = ".rdata$zRSETW_v1_5")]
 static NULL_METADATA_1: tracing_etw::_details::EventMetadataPtr =
     tracing_etw::_details::EventMetadataPtr::NONE;
 
 #[cfg(target_os = "windows")]
 #[used]
-#[unsafe(link_section = ".rdata$zRSETW5")]
+#[unsafe(link_section = ".rdata$zRSETW_v1_5")]
 static NULL_METADATA_2: tracing_etw::_details::EventMetadataPtr =
     tracing_etw::_details::EventMetadataPtr::NONE;
 

@@ -232,6 +232,28 @@ mod tests {
     };
     use tracing::callsite::Callsite;
 
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn schema_version_has_unsigned_16_bit_wire_encoding() {
+        use crate::native::LocalEventBuilder;
+
+        let mut actual = LocalEventBuilder::new();
+        (&mut actual).add_csver(0x0401);
+        let mut expected = LocalEventBuilder::new();
+        #[cfg(windows)]
+        expected.add_u16("__csver__", 0x0401, tracelogging::OutType::Default, 0);
+        #[cfg(target_os = "linux")]
+        expected.add_value(
+            "__csver__",
+            0x0401_u16,
+            eventheader::FieldFormat::Default,
+            0,
+        );
+
+        // Debug exposes the native metadata and payload buffers without a collector.
+        assert_eq!(alloc::format!("{actual:?}"), alloc::format!("{expected:?}"));
+    }
+
     #[derive(Debug, PartialEq)]
     enum Entry {
         CsVer(u16),

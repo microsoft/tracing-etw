@@ -19,6 +19,65 @@ encoding; requires a Linux 6.4+ kernel).
 Other platforms use a no-op exporter: providers are always disabled and no
 events are emitted.
 
+## Quickstart
+
+For a `std` application, add these dependencies to `Cargo.toml`:
+
+```toml
+[dependencies]
+tracing = "0.1"
+tracing-etw = "0.4"
+tracing-subscriber = "0.3"
+```
+
+Install the layer once at application startup, then use ordinary `tracing` macros:
+
+```rust
+use tracing_etw::LayerBuilder;
+use tracing_subscriber::prelude::*;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let layer = LayerBuilder::new("ExampleProvBasic").build()?;
+    tracing_subscriber::registry().with(layer).try_init()?;
+
+    tracing::info!(request_id = 42u64, "Request completed");
+    Ok(())
+}
+```
+
+`cargo run` does not print the event to the terminal. To see it in a trace,
+enable `ExampleProvBasic` at level `INFO` and keyword `1` before the event
+fires. The record contains `request_id = 42`. If you also want terminal
+output, add a `tracing_subscriber::fmt::layer()` alongside the native layer,
+as in the [basic example](examples/basic.rs).
+
+## Provider identity and filtering
+
+The **provider** is what the collector enables. Choose a stable name; for a
+name that works on both platforms, use ASCII letters, digits, and underscores.
+
+| Platform | How to select the quickstart event |
+| --- | --- |
+| Windows ETW | Enable the provider GUID at Informational level with keyword mask `0x1`. By default the GUID is derived from `ExampleProvBasic`; use `get_provider_id()` on the builder to read it, or `with_provider_id()` to supply an existing GUID. |
+| Linux `user_events` | Select `user_events:ExampleProvBasic_L4K1`. Each level/keyword pair is a separate tracepoint: `L4` is Informational and `K1` is the exact keyword, not a mask. The ETW GUID is not used. |
+
+Ordinary `tracing` events and spans use keyword `1` unless you change it with
+`with_default_keyword()`. Use `etw_event!` on either platform when a collector
+needs a stable event name and an explicit keyword. For example, this event
+uses `0x2` instead of the provider's default:
+
+```rust
+tracing_etw::etw_event!(name: "RequestCompleted", tracing::Level::INFO, 0x2, request_id = 42u64);
+```
+
+A **target** routes Rust events and spans to a layer; it does not enable a
+provider in the collector. `build()` accepts any target. To send only matching
+targets to this provider, replace `build()` with `build_with_target("requests")`
+and log with `tracing::info!(target: "requests", request_id = 42u64, "Request completed")`.
+The layer matches target prefixes `requests` and `ExampleProvBasic` (the provider
+name). Collector level and keyword filtering still applies, and other layers
+in the registry keep their own filters.
+
 ## Standalone subscriber
 
 The default `std` feature enables integration with `tracing-subscriber`'s span
